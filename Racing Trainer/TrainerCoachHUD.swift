@@ -443,7 +443,7 @@ struct TrainerCoachHUD: View {
 
             let mayCoach = !isPaused && practice.session == liveTurn.sourceSessionID
                 && liveTurn.cue.waitingFor != .routeBehind && analyzer.roadLines.isFresh(at: currentUptime)
-                && (turnIsFresh || practice.hint == "Lane center only · GPS unavailable")
+                && (turnIsFresh || practice.centerOnly)
             if mayCoach && showsPathHighlight && goal != "Off" && !practice.line.isEmpty {
                 Path { path in
                     for (index, point) in practice.line.enumerated() {
@@ -452,7 +452,7 @@ struct TrainerCoachHUD: View {
                         if index == 0 { path.move(to: p) } else { path.addLine(to: p) }
                     }
                 }
-                .stroke(Color.mint, style: StrokeStyle(lineWidth: 5 * scale, lineCap: .round, dash: [12, 8]))
+                .stroke(practice.centerOnly ? Color.white.opacity(0.8) : Color.mint, style: StrokeStyle(lineWidth: 5 * scale, lineCap: .round, dash: [12, 8]))
                 .mask { Rectangle().frame(width: videoRect.width, height: videoRect.height)
                         .position(x: videoRect.midX, y: videoRect.midY) }
                 .allowsHitTesting(false)

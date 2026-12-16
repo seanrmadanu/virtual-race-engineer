@@ -37,6 +37,7 @@ struct VehiclePractice: Codable {
 /// All time values come from the capture clock. No repeated display sample
 /// counts as another observation. The line stays within the observed corridor.
 @MainActor struct PracticeState {
+    var centerOnly = false
     var hint: String?
     var status = ""
     var line = [RoadPoint]()
@@ -67,6 +68,7 @@ struct VehiclePractice: Codable {
             key = id
             profile = VehiclePractice.load(id) ?? VehiclePractice()
         }
+        centerOnly = false
         hint = nil
         line.removeAll(keepingCapacity: true)
         status = ""
@@ -104,9 +106,19 @@ struct VehiclePractice: Codable {
         if baseline == nil { baseline = (t, mps) }
         guard goal != "Off" else { return }
         let road = analyzer.roadLines
-        guard road.isFresh(at: now), road.hasCorridor, analyzer.modelSupportsLine != false,
+        guard road.isFresh(at: now) else { previous = nil; driftSince = nil; return }
+        guard road.hasCorridor, analyzer.modelSupportsLine != false,
               let nearL = road.left.last, let nearR = road.right.last,
-              nearR.x - nearL.x >= 0.12 else { previous = nil; driftSince = nil; return }
+              nearR.x - nearL.x >= 0.12 else {
+            previous = nil
+            driftSince = nil
+            if goal != "Pace", !road.hasCorridor, let center = road.surface?.visibleCenter {
+                centerOnly = true
+                hint = "Road center only · Lane markings unclear"
+                line = center
+            }
+            return
+        }
         let offset = (1 - nearL.x - nearR.x) / (nearR.x - nearL.x)
         let fresh = turn.isFresh(at: now) && cue.stage != .unavailable
         let active = fresh && (cue.stage == .following || cue.stage == .turnNow)
@@ -143,7 +155,13 @@ struct VehiclePractice: Codable {
                 else { target = 0 }
                 line.append(RoadPoint(x: l.x + (r.x-l.x) * (0.5 + target), y: l.y))
             }
-            if !fresh { hint = "Lane center only · GPS unavailable"; return }
+            if !fresh {
+                centerOnly = true
+                hint = "Lane center only · GPS unavailable"
+                previous = nil
+                driftSince = nil
+                return
+            }
             if let prior = previous, road.capturedAt > prior.time {
                 let dt = road.capturedAt - prior.time
                 let velocity = (offset - prior.offset) / dt
@@ -179,5 +197,35 @@ struct VehiclePractice: Codable {
                   (forecast?.slowing ?? 0) < 0.45, abs(forecast?.bend ?? 0) < 0.002 {
             hint = (forecast?.speeding ?? 0) > 0.55 ? "Exit · Build speed if clear" : "Exit · Roll on gently"
         }
+    }
+}
+
+private extension RoadSurfaceEdges {
+    /// Use only the overlap of two independently observed edges. No extrapolation.
+    var visibleCenter: [RoadPoint]? {
+        guard left.count >= 6, right.count >= 6,
+              let l0 = left.first, let l1 = left.last, let r0 = right.first, let r1 = right.last else { return nil }
+        let low = max(l0.y, r0.y), high = min(l1.y, r1.y)
+        guard high - low >= 0.07 else { return nil }
+        func value(_ points: [RoadPoint], _ y: Double) -> Double? {
+            for (a,b) in zip(points, points.dropFirst()) where a.y <= y && y <= b.y && b.y > a.y {
+                return a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y)
+            }
+            return nil
+        }
+        var centers = [RoadPoint]()
+        var widths = [Double]()
+        for i in 0..<12 {
+            let y = i == 11 ? high : low + (high - low) * Double(i) / 11
+            guard let l = value(left, y), let r = value(right, y),
+                  l >= 0, r <= 1, r - l >= 0.06 else { return nil }
+            let x = (l + r) / 2
+            if let previous = centers.last, abs(previous.x - x) > 0.06 { return nil }
+            centers.append(RoadPoint(x: x, y: y))
+            widths.append(r - l)
+        }
+        guard widths[11] > max(0.2, widths[0] * 1.12),
+              abs(centers[11].x - 0.5) < widths[11] * 0.5 else { return nil }
+        return centers
     }
 }

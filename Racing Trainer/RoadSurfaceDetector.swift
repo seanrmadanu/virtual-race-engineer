@@ -31,7 +31,7 @@ nonisolated struct RoadSurfaceFit: Equatable, Sendable {
 /// walks up the picture row by row, following the stretch of that colour the
 /// car is on and noting where it ends on each side.
 ///
-/// Chase camera only. Uses one frame: no minimap, wheel, pedal or other frame.
+/// Uses one frame: no minimap, wheel, pedal or other frame.
 nonisolated struct RoadSurfaceDetector {
     static let columns = 480
     /// Rows searched, as fractions of frame height (the horizon is near 0.40).
@@ -54,10 +54,10 @@ nonisolated struct RoadSurfaceDetector {
     static let yellowLimit: Float = 0.20, blueLimit: Float = 0.26
 
     func analyze(_ buffer: CVPixelBuffer, camera: RoadCameraMode) -> RoadSurfaceFit? {
-        guard camera == .chase, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         guard width >= 480, height >= 270, abs(Double(width) / Double(height) - 16 / 9.0) < 0.03,
-              let rows = rows(in: buffer) else { return nil }
+              let rows = rows(in: buffer, camera: camera) else { return nil }
         return fit(rows)
     }
 
@@ -65,14 +65,14 @@ nonisolated struct RoadSurfaceDetector {
 
     /// Road extent per row, nearest row first. nil when the surface colour
     /// beside the car is not consistent enough to learn from.
-    func rows(in buffer: CVPixelBuffer) -> [RoadSurfaceRow]? {
+    func rows(in buffer: CVPixelBuffer, camera: RoadCameraMode = .chase) -> [RoadSurfaceRow]? {
         var none: [UInt8]? = nil
-        return rows(in: buffer, mask: &none)
+        return rows(in: buffer, mask: &none, camera: camera)
     }
 
     /// `mask`, when not nil, receives each cell's class for inspection
     /// (rows top to bottom, `columns` cells each): 1 road colour, 0 other, 2 hidden.
-    func rows(in buffer: CVPixelBuffer, mask: inout [UInt8]?) -> [RoadSurfaceRow]? {
+    func rows(in buffer: CVPixelBuffer, mask: inout [UInt8]?, camera: RoadCameraMode = .chase) -> [RoadSurfaceRow]? {
         CVPixelBufferLockBaseAddress(buffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
@@ -81,7 +81,9 @@ nonisolated struct RoadSurfaceDetector {
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
         let columns = Self.columns
         let firstRow = Int((Self.band.lowerBound * Self.rowsPerFrame).rounded(.up))
-        let lastRow = Int((Self.band.upperBound * Self.rowsPerFrame).rounded(.down))
+        // Exclude the dashboard and learn pavement through the windshield.
+        let bottom = camera == .chase ? Self.band.upperBound : 0.64
+        let lastRow = Int((bottom * Self.rowsPerFrame).rounded(.down))
         let rowCount = lastRow - firstRow + 1
         let cellWidth = Double(width) / Double(columns)
         // Two samples per cell soften compression noise and grass texture.
@@ -114,7 +116,10 @@ nonisolated struct RoadSurfaceDetector {
         // a shadow edge or a strip of verge inside them is outvoted.
         var seedU: [Float] = [], seedV: [Float] = []
         seedU.reserveCapacity(2048); seedV.reserveCapacity(2048)
-        for region in Self.seedRegions {
+        let seeds = camera == .chase ? Self.seedRegions : [
+            CGRect(x: 0.40, y: 0.53, width: 0.08, height: 0.06),
+            CGRect(x: 0.52, y: 0.53, width: 0.08, height: 0.06)]
+        for region in seeds {
             let r0 = max(0, Int(region.minY * Self.rowsPerFrame) - firstRow)
             let r1 = min(rowCount - 1, Int(region.maxY * Self.rowsPerFrame) - firstRow)
             let c0 = Int(region.minX * Double(columns)), c1 = Int(region.maxX * Double(columns))
@@ -124,13 +129,13 @@ nonisolated struct RoadSurfaceDetector {
             }
         }
         guard seedU.count >= 200 else { return nil }
-        seedU.sort(); seedV.sort()
-        let roadU = seedU[seedU.count / 2], roadV = seedV[seedV.count / 2]
+        let medianU = seedU.sorted()[seedU.count / 2], medianV = seedV.sorted()[seedV.count / 2]
+        let roadU = medianU, roadV = medianV
         let lowU = roadU - Self.greenLimit, highU = roadU + Self.redLimit
         let lowV = roadV - Self.yellowLimit, highV = roadV + Self.blueLimit
         // Most of the seed must be one colour, or there is nothing to follow.
         var agreeing = 0
-        for index in seedU.indices where seedU[index] >= lowU && seedU[index] <= highU { agreeing += 1 }
+        for index in seedU.indices where seedU[index] >= lowU && seedU[index] <= highU && seedV[index] >= lowV && seedV[index] <= highV { agreeing += 1 }
         guard agreeing * 10 >= seedU.count * 6 else { return nil }
 
         let carFirst = Int(Self.carBody.lowerBound * Double(columns)), carLast = Int(Self.carBody.upperBound * Double(columns))
@@ -162,7 +167,7 @@ nonisolated struct RoadSurfaceDetector {
             // The car is on the road: on rows it covers, each side is searched
             // outward from the car. Above it, from the middle of the row below.
             var fromLeft: Int, fromRight: Int
-            let behindCar = ny >= Self.carRoofTop
+            let behindCar = camera == .chase && ny >= Self.carRoofTop
             if behindCar {
                 fromLeft = ny >= Self.carBodyTop ? carFirst : roofFirst
                 fromRight = ny >= Self.carBodyTop ? carLast : roofLast

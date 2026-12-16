@@ -54,6 +54,7 @@ nonisolated struct RoadLineTracker {
     private let surfaceDetector = RoadSurfaceDetector()
     /// Set false to follow paint only (measurement tools compare the two).
     var usesSurface = true
+    private var lastCamera: RoadCameraMode?
     /// The road's own left and right edges, followed like the painted lines.
     private(set) var edges: [Track?] = [nil, nil]
     /// Smoothed bend reading and the last frame that supported it.
@@ -71,6 +72,10 @@ nonisolated struct RoadLineTracker {
 
     mutating func update(_ buffer: CVPixelBuffer, at time: Double,
                          camera: RoadCameraMode) -> (observation: RoadLineObservation, display: RoadLineObservation) {
+        if camera != lastCamera {
+            reset()
+            lastCamera = camera
+        }
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else {
             let missing = RoadLineObservation.unavailable(at: time, reason: "Unsupported road image format")
             return (missing, missing)
