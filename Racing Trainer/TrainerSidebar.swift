@@ -11,6 +11,7 @@ struct TrainerSidebar: View {
     @AppStorage("practice.observe") private var observe = false
     @AppStorage("practice.goal") private var goal = "Off"
     @AppStorage("setup.carName") private var car = ""
+    @AppStorage("practice.health") private var health = false
     @State private var draft = ""
     @State private var modelMessage = ""
     #if !WHEEL_CHECKS
@@ -65,6 +66,11 @@ struct TrainerSidebar: View {
                         draft = tune
                     }.disabled(car.isEmpty)
                     Toggle("Observe speed changes", isOn: $observe).disabled(car.isEmpty)
+                    Toggle("Guidance stats in session panel", isOn: $health)
+                    if health {
+                        Text("Gaps count half a second or more without a route cue while moving. Map p95 shows processing time for the slower frames.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker("Focus", selection: $goal) {
                         ForEach(["Off", "Line", "Pace", "Balanced"], id: \.self) { Text($0) }
                     }

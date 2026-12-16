@@ -859,6 +859,7 @@ struct ContentView: View {
     }
 
     private func startVideo(_ url: URL) {
+        confirmedSpeedUnit = false
         captureSession
             .pauseLiveSourcesForTestPlayback()
 
@@ -881,6 +882,7 @@ struct ContentView: View {
             return
         }
 
+        confirmedSpeedUnit = false
         videoFilePlayback.unload()
 
         let outputUID =

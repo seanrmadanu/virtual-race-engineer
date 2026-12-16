@@ -51,8 +51,7 @@ struct VehiclePractice: Codable {
     private var lastTurn = -Double.infinity
     private var rate: Double?
     private var profile = VehiclePractice()
-    private var latency = 0.0
-    private var previousMap = -Double.infinity
+    private var collecting = false
     private var driftSince: Double?
     private var driftSign = 0
 
@@ -74,12 +73,13 @@ struct VehiclePractice: Codable {
         status = ""
         guard goal != "Off" || observe else { return }
         let map = analyzer.coachSnapshot
-        if map.sourceFrameUptime > previousMap, map.processingLatencyMilliseconds.isFinite {
-            previousMap = map.sourceFrameUptime
-            latency += (map.processingLatencyMilliseconds - latency) * (latency == 0 ? 1 : 0.15)
-        }
+        if collecting != observe { baseline = nil; rate = nil; collecting = observe }
         if observe && !id.isEmpty {
-            status = "Observed +\(profile.acceleration.count) / −\(profile.deceleration.count) · Map \(Int(latency.rounded())) ms"
+            func estimate(_ values: [Double]) -> String {
+                guard let value = profile.capacity(values) else { return "\(values.count)/12" }
+                return String(format: "%.1f m/s²", value)
+            }
+            status = "Acceleration \(estimate(profile.acceleration)) · Deceleration \(estimate(profile.deceleration))"
         }
         let turn = analyzer.turnGuidance
         let cue = turn.cue
@@ -135,14 +135,13 @@ struct VehiclePractice: Codable {
             lastTurn = now
         }
         let exiting = (fresh && cue.stage == .straight && now - lastTurn < 1.3)
-            || (active && peak > 0.005 && strength < peak * 0.55 && road.curvature != nil)
+            || (active && now - started > 0.45 && peak > 0.005 && strength < peak * 0.55 && road.curvature != nil)
         let linked = active && cue.upcomingDirection == (sign < 0 ? "right" : "left")
         let apex = active && !exiting && now - started > 0.45 && strength >= 0.005
         let forecast = road.curvature.flatMap { PracticeForecast.shared?.forecast(mps: mps, curvature: $0) }
 
+        if active, let bend = road.bend, bend != "straight", bend != cue.direction { return }
         if goal != "Pace" {
-            let agreement = road.bend == nil || road.bend == "straight" || road.bend == cue.direction
-            if fresh && !agreement && active { return }
             let count = road.left.count
             for (i, pair) in zip(road.left, road.right).enumerated() {
                 let (l, r) = pair
@@ -187,12 +186,23 @@ struct VehiclePractice: Codable {
         guard fresh, goal != "Line", !linked, abs(offset) < 0.52 else { return }
         let braking = profile.capacity(profile.deceleration) ?? 4
         let build = profile.capacity(profile.acceleration) ?? 3
-        if approach, let eta = cue.secondsToTurn, eta > 0, mps > 12 {
-            let lead = min(4.5, max(1.2, mps * 0.28 / braking + 0.45))
-            if eta <= lead && (rate ?? 0) > -1 {
+        if approach, let etaAtCue = cue.secondsToTurn, mps > 12, let rate,
+           map.direction.rawValue.lowercased() == cue.direction,
+           abs(map.sourceFrameUptime - turn.sourceFrameUptime) < 0.3 {
+            let reduction: Double
+            switch map.severity {
+            case .gentle: reduction = 0.10
+            case .medium: reduction = 0.22
+            case .sharp: reduction = 0.36
+            case .uTurn: reduction = 0.48
+            default: return
+            }
+            let eta = etaAtCue - max(0, now - cue.time)
+            let lead = min(4.5, max(1.2, mps * reduction / braking + 0.45))
+            if eta > 0 && eta <= lead && rate > -1 {
                 hint = eta < lead * 0.65 || (forecast?.slowing ?? 0) > 0.55 ? "Brake gently before entry" : "Ease off before entry"
             }
-        } else if exiting, cue.stage == .straight, cue.upcomingDirection != "left", cue.upcomingDirection != "right",
+        } else if exiting, cue.stage == .straight, map.severity == .straight, cue.upcomingDirection != "left", cue.upcomingDirection != "right",
                   road.bend == "straight", let rate, rate < build * 0.5,
                   (forecast?.slowing ?? 0) < 0.45, abs(forecast?.bend ?? 0) < 0.002 {
             hint = (forecast?.speeding ?? 0) > 0.55 ? "Exit · Build speed if clear" : "Exit · Roll on gently"
@@ -227,5 +237,59 @@ private extension RoadSurfaceEdges {
         guard widths[11] > max(0.2, widths[0] * 1.12),
               abs(centers[11].x - 0.5) < widths[11] * 0.5 else { return nil }
         return centers
+    }
+}
+
+/// Rolling display measurements from the HUD clock. Excludes pauses, stopped
+/// vehicles, confirmed wrong-way travel and sessions without confirmed speed.
+struct GuidanceHealth {
+    private var session = -1
+    private var lastTick: Double?
+    private var lastMap: Double?
+    private var gaps = 0
+    private var gapTime = 0.0
+    private var longest = 0.0
+    private var measured = 0.0
+    private var guided = 0.0
+    private var samples = [Double]()
+    private var nextReport = 0.0
+    private(set) var summary = "Waiting for movement"
+
+    mutating func sample(_ analyzer: FrameAnalyzer, at now: Double, paused: Bool) {
+        let generation = analyzer.activeSession
+        if session != generation { self = Self(); session = generation }
+        let turn = analyzer.turnGuidance
+        let dt = now - (lastTick ?? now)
+        lastTick = now
+        guard !paused, (0...0.5).contains(dt), turn.sourceSessionID == session,
+              let speed = analyzer.coachSpeed, speed.sourceSessionID == session, speed.value > 3,
+              (0...CoachSafetyPolicy.maximumSpeedAge).contains(now - speed.sourceFrameUptime),
+              turn.cue.waitingFor != .routeBehind else {
+            gapTime = 0
+            return
+        }
+        let map = analyzer.coachSnapshot
+        if map.sourceFrameUptime != lastMap, map.sourceFrameUptime > 0,
+           (0...5000).contains(map.processingLatencyMilliseconds) {
+            lastMap = map.sourceFrameUptime
+            samples.append(map.processingLatencyMilliseconds)
+            if samples.count > 300 { samples.removeFirst() }
+        }
+        measured += dt
+        if turn.isFresh(at: now) && turn.cue.stage != .unavailable {
+            guided += dt
+            gapTime = 0
+        } else {
+            let before = gapTime
+            gapTime += dt
+            if before < 0.5 && gapTime >= 0.5 { gaps += 1 }
+            longest = max(longest, gapTime)
+        }
+        guard measured > 0, now >= nextReport else { return }
+        nextReport = now + 1
+        let sorted = samples.sorted()
+        let latency = sorted.isEmpty ? "—" : String(Int(sorted[(sorted.count - 1) * 95 / 100].rounded()))
+        summary = String(format: "Guidance %.0f%% · %d gaps · longest %.1fs", 100 * guided / measured, gaps, longest)
+            + "\nMap p95 \(latency) ms · \(Int(measured))s moving"
     }
 }

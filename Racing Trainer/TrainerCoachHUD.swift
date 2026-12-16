@@ -323,6 +323,8 @@ struct TrainerCoachHUD: View {
 
     @State private var sessionStart = Date()
     @State private var practice = PracticeState()
+    @State private var health = GuidanceHealth()
+    @AppStorage("practice.health") private var showHealth = false
     @AppStorage("practice.goal") private var goal = "Off"
     @AppStorage("practice.observe") private var observe = false
     @AppStorage("practice.tune") private var tune = "Stock"
@@ -376,6 +378,9 @@ struct TrainerCoachHUD: View {
                 now: context.date
             )
             .onChange(of: context.date, initial: true) { _, _ in
+                if showHealth {
+                    health.sample(analyzer, at: ProcessInfo.processInfo.systemUptime, paused: isPaused)
+                }
                 if !isPaused && (goal != "Off" || observe) {
                     practice.update(analyzer, car: car, tune: tune, observe: observe,
                                     goal: goal, now: ProcessInfo.processInfo.systemUptime)
@@ -386,6 +391,8 @@ struct TrainerCoachHUD: View {
             .onChange(of: voiceMuted || isPaused || !showsNavigationCard || voiceVolume <= 0) { _, disabled in
                 if disabled { voice.stop() }
             }
+            .onChange(of: pathRibbon) { _, _ in analyzer.reset() }
+            .onChange(of: showHealth) { _, _ in health = GuidanceHealth() }
             .onDisappear { voice.stop() }
         }
     }
@@ -482,7 +489,7 @@ struct TrainerCoachHUD: View {
             }
 
             if showsSessionPanel {
-                SessionPanelView(elapsed: now.timeIntervalSince(sessionStart))
+                SessionPanelView(elapsed: now.timeIntervalSince(sessionStart), health: showHealth ? health.summary : nil)
                 .fixedSize()
                 .overlayHighlight(.sessionPanel, highlightsItems, cornerRadius: 24)
                 .scaleEffect(scale, anchor: .topTrailing)
@@ -659,9 +666,11 @@ private struct NavigationCardView: View {
 /// list used a different bend selector and could contradict the navigation card.
 private struct SessionPanelView: View {
     let elapsed: TimeInterval
+    let health: String?
 
     var body: some View {
-        HStack(spacing: 10) {
+        VStack(alignment: .trailing, spacing: 5) {
+            HStack(spacing: 10) {
             Text("Session")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(HUDPalette.label)
@@ -669,6 +678,11 @@ private struct SessionPanelView: View {
                 .font(.system(size: 17, weight: .medium, design: .monospaced))
                 .foregroundStyle(.white)
                 .monospacedDigit()
+            }
+            if let health {
+                Text(health).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                    .multilineTextAlignment(.trailing)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)

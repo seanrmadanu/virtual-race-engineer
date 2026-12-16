@@ -29,6 +29,7 @@ struct SetupChecklistPanel: View {
     /// Rows where the player chose to enter the value instead of showing it.
     @State private var manualEntry: Set<SetupItemID> = []
     @State private var angleText = ""
+    @State private var carDraft = ""
 
     private var isReady: Bool { SetupChecklist.isReady(items) }
 
@@ -85,7 +86,7 @@ struct SetupChecklistPanel: View {
             sectionTitle("Read from the game's menus")
             ForEach(items.filter { !$0.id.isRequired }) { row($0) }
             Text(isWatching
-                 ? "The app is reading the screen. Move through the game's menus and each item ticks when it's seen. Guidance doesn't use these three yet."
+                 ? "The app is reading the screen. Move through the game's menus and each item ticks when it's seen. Save the car and tune before observing speed changes."
                  : "Play the video or connect the capture card so the app can read the screen.")
                 .font(.system(size: 11 * scale))
                 .foregroundStyle(SetupPalette.label)
@@ -152,6 +153,7 @@ struct SetupChecklistPanel: View {
             } else if item.id != .assists {
                 linkButton("Enter it yourself") {
                     if item.id == .steeringAngle { angleText = "" }
+                    if item.id == .car { carDraft = preferences.carName }
                     manualEntry.insert(item.id)
                     onInteraction()
                 }
@@ -181,18 +183,28 @@ struct SetupChecklistPanel: View {
                     .foregroundStyle(SetupPalette.label)
             }
         case .car:
-            field("Car name", text: Binding(
-                get: { preferences.carName },
-                set: {
-                    preferences.carName = $0
-                    preferences.carSpecs = ""
-                    preferences.readFromScreen.remove(.car)
-                    onInteraction()
-                }), width: 200 * scale)
-                .accessibilityLabel("Car name")
+            HStack {
+                field("Car name", text: $carDraft, width: 145 * scale)
+                    .accessibilityLabel("Car name")
+                    .onSubmit { saveCar() }
+                Button("Save") { saveCar() }
+                    .disabled(carDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         default:
             EmptyView()
         }
+    }
+
+    private func saveCar() {
+        let name = carDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        var next = preferences
+        next.carName = name
+        next.carSpecs = ""
+        next.readFromScreen.remove(.car)
+        preferences = next
+        manualEntry.remove(.car)
+        onInteraction()
     }
 
     private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {

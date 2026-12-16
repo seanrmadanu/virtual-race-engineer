@@ -49,9 +49,19 @@ struct SetupChecklistOverlay: View {
         next.steeringRange = restored?.range ?? ""
         next.assists = restored?.assists ?? ""
         next.readFromScreen.subtract([.steeringAngle, .assists])
-        if settings.carName == carName || settings.carSpecs == carSpecs {
+        if settings.carName == carName || settings.carSpecs.isEmpty || !settings.readFromScreen.contains(.car) {
             next.carSpecs = restored?.specs ?? ""
             next.readFromScreen.remove(.car)
+        }
+        if settings.carName != carName && !settings.carName.isEmpty {
+            if settings.steeringRange != steeringRange && settings.readFromScreen.contains(.steeringAngle) {
+                next.steeringRange = settings.steeringRange
+                next.readFromScreen.insert(.steeringAngle)
+            }
+            if settings.assists != assists && settings.readFromScreen.contains(.assists) {
+                next.assists = settings.assists
+                next.readFromScreen.insert(.assists)
+            }
         }
         write(next)
     }

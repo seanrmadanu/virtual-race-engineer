@@ -130,8 +130,18 @@ nonisolated enum SetupScreenMatcher {
             }
         }
         guard specs.count >= 2 else { return nil }
+        for line in lines {
+            let tokens = line.text.uppercased().split { !$0.isLetter && !$0.isNumber }
+            if let drive = tokens.first(where: { ["AWD","RWD","FWD","4WD"].contains(String($0)) }) {
+                specs.append("Drivetrain \(drive)")
+                if tokens.count <= 2 { specLines.append(line) }
+                break
+            }
+        }
+        let headings = ["performance", "vehicles", "garage", "pro settings", "specifications", "vehicle details"]
+
         let name = lines.filter { line in
-            !specLines.contains(line) && line.text.filter(\.isLetter).count >= 3
+            !headings.contains(line.text.lowercased().trimmingCharacters(in: .whitespaces)) && !specLines.contains(line) && line.text.filter(\.isLetter).count >= 3
                 && line.text.filter(\.isLetter).count * 2 >= line.text.count
         }.max { $0.height < $1.height }
         guard let name else { return nil }
