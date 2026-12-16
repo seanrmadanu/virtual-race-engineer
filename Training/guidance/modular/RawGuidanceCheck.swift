@@ -23,7 +23,7 @@ import Foundation
         var accepted = 0, brakeHints = 0, conflicts = 0, warnings = 0
         var previous = 0.0, peakStep = 0.0
         let start = ProcessInfo.processInfo.systemUptime
-        print("seconds,stage,direction,waiting,displaySpeed,coachSpeed,targetDegrees,drawnDegrees,mapMs,hint")
+        print("seconds,stage,direction,waiting,displaySpeed,coachSpeed,targetDegrees,drawnDegrees,mapMs,hint,instruction")
         for i in 0..<frames {
             let buffer = try readFrame()
             let pts = first + Double(i) / 10
@@ -56,7 +56,7 @@ import Foundation
             let hint = (practice.hint ?? "").replacingOccurrences(of: ",", with: " ")
             print([String(format: "%.1f", pts), turn.cue.stage.rawValue, turn.cue.direction,
                    turn.cue.waitingFor?.rawValue ?? "", speed, trusted, degrees, String(previous),
-                   String(analyzer.coachSnapshot.processingLatencyMilliseconds), hint].joined(separator: ","))
+                   String(analyzer.coachSnapshot.processingLatencyMilliseconds), hint, turn.cue.instruction.replacingOccurrences(of: ",", with: " ")].joined(separator: ","))
         }
         let braking = accepted == 0 ? "unverified (no trusted speed)" : "\(brakeHints) brake samples, timing unverified"
         let summary = "samples=\(frames) trustedSpeed=\(accepted) offRoute=\(warnings) conflicts=\(conflicts) peakDegreesPerTick=\(peakStep) braking=\(braking)\n"

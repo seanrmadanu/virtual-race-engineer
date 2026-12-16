@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Combine
 
 private nonisolated struct TrafficInput: @unchecked Sendable {

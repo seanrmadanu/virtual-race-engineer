@@ -176,7 +176,13 @@ nonisolated extension TurnGuidanceSample {
         }
     }
 
+    private var straightThen: String? {
+        guard stage == .straight, let upcomingDirection, ["left", "right"].contains(upcomingDirection) else { return nil }
+        return upcomingDirection
+    }
+
     var instruction: String {
+        if let straightThen { return "Straight, then \(straightThen)" }
         if let side = advanceDirection {
             if side == direction, let seconds = advanceSeconds { return "\(advanceName) in ~\(seconds) s" }
             return "\(advanceName) ahead"
@@ -187,6 +193,7 @@ nonisolated extension TurnGuidanceSample {
     }
 
     var detail: String? {
+        if straightThen != nil { return nil }
         if advanceDirection != nil {
             return currentDirection == "straight" ? "Stay straight for now" : "Follow the road for now"
         }
