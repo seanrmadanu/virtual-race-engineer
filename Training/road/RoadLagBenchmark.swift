@@ -11,7 +11,7 @@ import Foundation
         guard args.count == 3, let start = Double(args[1]), let seconds = Double(args[2]) else {
             print("Usage: road-lag-benchmark VIDEO START SECONDS"); exit(2)
         }
-        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": "reference-video2-v1", "guidance.speedUnit": "km/h"],
+        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": "reference-video2-v1", "guidance.speedUnit": "km/h", "setup.speedUnitConfirmed": true],
                                                forName: UserDefaults.argumentDomain)
         let analyzer = FrameAnalyzer(targetSpeedAnalysisFPS: 15, targetMinimapAnalysisFPS: 30)
         analyzer.reset()

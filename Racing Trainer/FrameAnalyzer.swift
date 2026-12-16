@@ -455,6 +455,12 @@ final class FrameAnalyzer:
 
     // MARK: - Speed Filter
 
+    private(set) var coachSpeed: MinimapSpeedSample?
+    var activeSession: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return generation
+    }
     private(set) var speedTrace: [(time: Double, value: Int)] = []
     private var speedFilter = SpeedReadingFilter()
 
@@ -775,6 +781,7 @@ final class FrameAnalyzer:
             self.roadDisplay = .empty
             self.turnGuidance = .empty
 
+            self.coachSpeed = nil
             self.speedTrace.removeAll()
             self.detectedSpeed = nil
             self.rawDetectedSpeed = nil
@@ -934,6 +941,12 @@ final class FrameAnalyzer:
                     measuredFPS
 
                 if self.detectedSpeedUnit != stabilizedUnit { self.speedTrace.removeAll() }
+                if accepted, speedOCRResult.speed != nil, speedOCRResult.confidence >= 0.30,
+                   stabilizedUnit != nil, let stabilizedSpeed {
+                    self.coachSpeed = MinimapSpeedSample(value: stabilizedSpeed,
+                        confidence: speedOCRResult.confidence, sourceFrameUptime: sourceFrameUptime,
+                        completionUptime: completionUptime, sourceSessionID: currentGeneration)
+                } else { self.coachSpeed = nil }
                 if accepted, let stabilizedSpeed {
                     self.speedTrace.removeAll { sourceFrameUptime - $0.time > 6 }
                     self.speedTrace.append((sourceFrameUptime, stabilizedSpeed))
@@ -1335,7 +1348,8 @@ final class FrameAnalyzer:
     }
 
     private func confirmedGuidanceSpeedUnit() -> String? {
-        let unit = UserDefaults.standard.string(forKey: "guidance.speedUnit") ?? "km/h"
+        guard UserDefaults.standard.bool(forKey: "setup.speedUnitConfirmed"),
+              let unit = UserDefaults.standard.string(forKey: "guidance.speedUnit") else { return nil }
         return ["km/h", "mph"].contains(unit) ? unit : nil
     }
 

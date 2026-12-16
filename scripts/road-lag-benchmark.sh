@@ -4,7 +4,7 @@
 set -euo pipefail
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 build_dir="$(mktemp -d /private/tmp/racing-road-lag.XXXXXX)"
-sources=(CoachSafetyPolicy ModularCoach MinimapCoachModels RoadLineDetector RouteTurnSelector MotorfestHUDLayout MotorfestSpeedRecognizer MinimapRouteDetector MinimapGeometryAnalyzer MinimapMotionTracker MinimapDrivingCoachEngine LearnedRouteSegmenter LearnedRouteSegmenterWeights RouteComponentVerifier RouteComponentVerifierWeights TurnGuidance TurnGuidanceTracker LiveTurnGuidance CornerTechnique CornerTechniqueTracker ModelReviewModels FrameAnalyzer RoadLineTracker)
+sources=(CoachSafetyPolicy ModularCoach MinimapCoachModels RoadLineDetector RoadBend RoadSurfaceDetector LinkedTurns RouteTurnSelector MotorfestHUDLayout MotorfestSpeedRecognizer MinimapRouteDetector MinimapGeometryAnalyzer MinimapMotionTracker MinimapDrivingCoachEngine LearnedRouteSegmenter LearnedRouteSegmenterWeights RouteComponentVerifier RouteComponentVerifierWeights TurnGuidance TurnGuidanceTracker LiveTurnGuidance CornerTechnique CornerTechniqueTracker ModelReviewModels FrameAnalyzer RoadLineTracker)
 paths=()
 for source in "${sources[@]}"; do paths+=("$project_dir/Racing Trainer/$source.swift"); done
 xcrun swiftc -swift-version 5 -parse-as-library "${4:--O}" -module-cache-path "$build_dir/cache" \

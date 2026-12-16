@@ -13,18 +13,22 @@ import Foundation
         guard ["reference-video2-v1", "motorfest-standard-v1"].contains(profile) else {
             throw ModelReviewError.invalid("Unknown HUD profile")
         }
-        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": profile, "guidance.speedUnit": "km/h"],
+        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": profile, "guidance.speedUnit": "km/h", "setup.speedUnitConfirmed": true],
                                                forName: UserDefaults.argumentDomain)
         let analyzer = FrameAnalyzer(targetSpeedAnalysisFPS: 15, targetMinimapAnalysisFPS: 30)
         analyzer.reset()
         let asset = AVURLAsset(url: URL(fileURLWithPath: args[0]))
-        let track = try await asset.loadTracks(withMediaType: .video)[0]
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw ModelReviewError.invalid("No usable video track.")
+        }
         let reader = try AVAssetReader(asset: asset)
         reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 60000),
                                        end: CMTime(seconds: end, preferredTimescale: 60000))
         let output = AVAssetReaderTrackOutput(track: track,
             outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-        reader.add(output); precondition(reader.startReading())
+        guard reader.canAdd(output) else { throw ModelReviewError.invalid("Unsupported video output.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? ModelReviewError.invalid("Cannot start decoding.") }
         var nextTime = start, frames = 0, lastPublishedTime = -Double.infinity
         var stages: [String: Int] = [:]
         var trace: [[String: Any]] = []

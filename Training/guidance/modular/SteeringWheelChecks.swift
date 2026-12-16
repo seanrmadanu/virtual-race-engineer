@@ -10,7 +10,7 @@ import SwiftUI
             throw ModelReviewError.invalid("Usage: check-steering-wheel.sh VIDEO START END PROFILE OUTPUT")
         }
         NSApplication.shared.setActivationPolicy(.prohibited)
-        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": args[3], "guidance.speedUnit": "km/h"],
+        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": args[3], "guidance.speedUnit": "km/h", "setup.speedUnitConfirmed": true],
                                                forName: UserDefaults.argumentDomain)
         let directory = URL(fileURLWithPath: args[4], isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -32,8 +32,8 @@ import SwiftUI
         #if WHEEL_BASELINE
         let baselineMotion = BaselineWheelMotion()
         #endif
-        var trace: [[String: Any]] = [], nextTime = start, lastTitle = "", lastTarget: Double?
-        var activeFrames = 0, sameCueTargetChanges = 0
+        var trace: [[String: Any]] = [], nextTime = start, lastTick: Double?, lastSession: Int?
+        var activeFrames = 0
         while let sample = output.copyNextSampleBuffer() {
             let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
             guard pts + 0.001 >= nextTime, let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
@@ -42,10 +42,19 @@ import SwiftUI
             try await Task.sleep(nanoseconds: 33_333_333)
             let now = ProcessInfo.processInfo.systemUptime, cue = analyzer.turnGuidance
             let target = SteeringWheelTarget.degrees(turn: cue, at: now)
+            let previous = motion.angle
             let angle = motion.advance(toward: target, at: now, reduceMotion: false, session: cue.sourceSessionID)
-            if let target, target != 0 { activeFrames += 1 }
-            if cue.cue.title == lastTitle, let target, let lastTarget, target != lastTarget { sameCueTargetChanges += 1 }
-            lastTitle = cue.cue.title; lastTarget = target
+            if let target, target != 0 {
+                activeFrames += 1
+                precondition(target == cue.cue.steeringDegrees, "Missing road-based target")
+                precondition(cue.cue.direction == (target < 0 ? "left" : "right"))
+            }
+            if let lastTick, lastSession == cue.sourceSessionID {
+                precondition(abs(angle - previous) <= SteeringWheelMotion.maximumSpeed * (now - lastTick) + 0.05,
+                             "Wheel jumped between display frames")
+            }
+            lastTick = now
+            lastSession = cue.sourceSessionID
             var row: [String: Any] = ["time": pts, "title": cue.cue.title, "stage": cue.cue.stage.rawValue,
                 "target": target as Any? ?? NSNull(), "angle": angle, "reason": cue.cue.reason]
             #if WHEEL_BASELINE
@@ -59,7 +68,6 @@ import SwiftUI
         }
         precondition(reader.status == .completed)
         precondition(activeFrames > 20, "No sustained steering cue exercised")
-        precondition(sameCueTargetChanges == 0, "Stable cue changed wheel target")
         try JSONSerialization.data(withJSONObject: trace, options: [.sortedKeys, .prettyPrinted])
             .write(to: directory.appendingPathComponent("wheel-trace.json"))
         try await Task.sleep(nanoseconds: 800_000_000)
@@ -68,7 +76,7 @@ import SwiftUI
         analyzer.reset()
         try await Task.sleep(nanoseconds: 100_000_000)
         precondition(analyzer.turnGuidance.cue.stage == .unavailable)
-        print("PASS \(trace.count) native frames; \(activeFrames) active steering frames; zero same-cue target changes; stale/source reset; no pedal commands")
+        print("PASS \(trace.count) native frames; \(activeFrames) active steering frames; road targets agree with cue direction and obey speed limit; stale/source reset; no pedal commands")
 
         try render(directory: directory)
     }

@@ -110,7 +110,9 @@ nonisolated enum SetupScreenMatcher {
             ("Top speed", [["top", "speed"], ["max", "speed"], ["maximum", "speed"]]),
             ("Acceleration", [["acceleration"], ["0", "60"], ["0", "100"], ["0", "62"]]),
             ("Power", [["power"], ["horsepower"]]),
-            ("Weight", [["weight"]]),
+            ("Weight", [["weight"], ["curb", "weight"]]),
+            ("Torque", [["torque"], ["max", "torque"]]),
+            ("Displacement", [["displacement"], ["engine", "size"]]),
             ("Braking", [["braking"]]),
             ("Handling", [["handling"]]),
         ]
@@ -134,7 +136,7 @@ nonisolated enum SetupScreenMatcher {
         }.max { $0.height < $1.height }
         guard let name else { return nil }
         let clean = name.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return SetupReading(value: clean, summary: specs.prefix(3).joined(separator: " · "))
+        return SetupReading(value: clean, summary: specs.joined(separator: " · "))
     }
 
     // MARK: - Text helpers

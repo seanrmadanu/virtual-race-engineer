@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @AppStorage("guidance.hudProfile") private var guidanceHUDProfile = "motorfest-standard-v1"
+    @AppStorage("setup.speedUnitConfirmed") private var confirmedSpeedUnit = false
     @AppStorage("guidance.speedUnit") private var guidanceSpeedUnit = "km/h"
     let modelReview: ModelReviewStore
     @State private var showsDiagnostics = false
@@ -340,6 +341,7 @@ struct ContentView: View {
                     loadedArgumentVideo = true
                     guidanceHUDProfile = "reference-video2-v1"
                     guidanceSpeedUnit = "km/h"
+                    confirmedSpeedUnit = true
                     gameMuted = true
                     videoFilePlayback.setAudio(volume: gameVolume, muted: true)
                     captureSession.pauseLiveSourcesForTestPlayback()
@@ -374,6 +376,7 @@ struct ContentView: View {
                 if let index = args.firstIndex(of: "--guidance-speed-unit"), index + 1 < args.count,
                    ["km/h", "mph", "unknown"].contains(args[index + 1]) {
                     guidanceSpeedUnit = args[index + 1]
+                    confirmedSpeedUnit = guidanceSpeedUnit != "unknown"
                 }
                 if let index = args.firstIndex(of: "--test-video"), index + 1 < args.count {
                     captureSession.pauseLiveSourcesForTestPlayback()
@@ -382,6 +385,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: guidanceHUDProfile) { _, _ in captureSession.frameAnalyzer.reset() }
+        .onChange(of: confirmedSpeedUnit) { _, _ in captureSession.frameAnalyzer.reset() }
         .onChange(of: guidanceSpeedUnit) { _, _ in captureSession.frameAnalyzer.reset() }
         .onReceive(videoFilePlayback.$isReady) { ready in
             let args = CommandLine.arguments
@@ -654,7 +658,9 @@ struct ContentView: View {
                     Text("Standard Motorfest HUD").tag("motorfest-standard-v1")
                     Text("Reference Recording HUD").tag("reference-video2-v1")
                 }
-                Picker("Speed Unit", selection: $guidanceSpeedUnit) {
+                Picker("Speed Unit", selection: Binding(
+                    get: { confirmedSpeedUnit ? guidanceSpeedUnit : "unknown" },
+                    set: { guidanceSpeedUnit = $0; confirmedSpeedUnit = $0 != "unknown" })) {
                     Text("km/h").tag("km/h")
                     Text("mph").tag("mph")
                     Text("Unconfirmed").tag("unknown")
@@ -846,13 +852,13 @@ struct ContentView: View {
             .quickTimeMovie
         ]
 
-        guard panel.runModal() ==
-                .OK,
-              let url =
-                panel.url else {
-            return
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            startVideo(url)
         }
+    }
 
+    private func startVideo(_ url: URL) {
         captureSession
             .pauseLiveSourcesForTestPlayback()
 

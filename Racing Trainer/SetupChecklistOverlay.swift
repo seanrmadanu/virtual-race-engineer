@@ -110,9 +110,9 @@ struct SetupChecklistOverlay: View {
             withAnimation(.easeOut(duration: 0.18)) { presentation = next }
         }
 
-        // The screen is read only while the checklist is open.
-        analyzer.setKeepsLatestFrame(next.isExpanded)
-        guard next.isExpanded else {
+        let scanning = next.isExpanded || (!speedUnitConfirmed && !isPaused && raw.speedReadable)
+        analyzer.setKeepsLatestFrame(scanning)
+        guard scanning else {
             confirmer.reset()
             if gameMenuOpen { gameMenuOpen = false }
             return
@@ -125,12 +125,22 @@ struct SetupChecklistOverlay: View {
 
     private func readScreen(_ frame: CVPixelBuffer) {
         isReadingScreen = true
+        let session = analyzer.activeSession
         let box = FrameBox(buffer: frame)
         Task {
             // Off the main thread and off the analyzer's queues.
             let lines = await Task.detached(priority: .utility) { SetupScreenReader.lines(in: box.buffer) }.value
             isReadingScreen = false
-            guard presentation.isExpanded, !Task.isCancelled else { return }
+            guard session == analyzer.activeSession, !Task.isCancelled else { confirmer.reset(); return }
+            if !presentation.isExpanded {
+                guard !speedUnitConfirmed, !isPaused else { return }
+                let readings = SetupScreenMatcher.read(lines).filter { $0.key == .speedUnit }
+                if let unit = confirmer.confirm(readings)[.speedUnit] {
+                    speedUnit = unit.value
+                    speedUnitConfirmed = true
+                }
+                return
+            }
             let menu = SetupScreenMatcher.looksLikeSettingsMenu(lines)
             if menu != gameMenuOpen { gameMenuOpen = menu }
             var preferences = currentPreferences

@@ -8,7 +8,7 @@ import Foundation
 @main struct WheelTrace {
     @MainActor static func main() async throws {
         let args = Array(CommandLine.arguments.dropFirst())
-        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": "reference-video2-v1", "guidance.speedUnit": "km/h"],
+        UserDefaults.standard.setVolatileDomain(["guidance.hudProfile": "reference-video2-v1", "guidance.speedUnit": "km/h", "setup.speedUnitConfirmed": true],
                                                forName: UserDefaults.argumentDomain)
         let analyzer = FrameAnalyzer(targetSpeedAnalysisFPS: 15, targetMinimapAnalysisFPS: 30)
         analyzer.reset()

@@ -19,6 +19,7 @@ import Foundation
             throw ModelReviewError.invalid("Use the matching original trace and a new output directory.")
         }
         var tracker = TurnGuidanceTracker(), samples: [TurnGuidanceSample] = [], events: [ModelReviewEvent] = []
+        tracker.rule = .configured(TurnInRule.enabled)
         let originalTimes = Set(base.events.map(\.time))
         let decoder = JSONDecoder(), encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -33,7 +34,7 @@ import Foundation
         }
         let data = try encoder.encode(samples)
         let executableHash = try Bundle.main.executableURL.map { try ReviewFileIdentity.hash($0) } ?? TurnGuidanceTracker.version
-        let modelHash = ReviewFileIdentity.hash(Data((base.modelSHA256 + TurnGuidanceTracker.version + executableHash).utf8))
+        let modelHash = ReviewFileIdentity.hash(Data((base.modelSHA256 + TurnGuidanceTracker.version + String(tracker.rule.measuresFromVisibleRoute) + executableHash).utf8))
         let predictionsHash = ReviewFileIdentity.hash(Data(base.predictionsSHA256.utf8) + data)
         let result = ModelReviewBundle(schemaVersion: base.schemaVersion, title: base.title, source: base.source,
             modelSHA256: modelHash, predictionsSHA256: predictionsHash, events: events,
