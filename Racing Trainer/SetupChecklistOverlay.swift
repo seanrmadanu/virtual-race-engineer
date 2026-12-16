@@ -31,6 +31,31 @@ struct SetupChecklistOverlay: View {
     /// One screen read a second is enough for a menu and keeps the cost low.
     private static let scanInterval = 0.9
 
+    @AppStorage("practice.tune") private var tune = "Stock"
+
+    private func persist(_ settings: SetupPreferences, tune: String) {
+        let key = VehiclePractice.key(settings.carName, tune)
+        var profile = VehiclePractice.load(key) ?? VehiclePractice()
+        profile.range = settings.steeringRange
+        profile.assists = settings.assists
+        profile.specs = settings.carSpecs
+        profile.save(key)
+    }
+
+    private func switchProfile(_ settings: SetupPreferences, from oldTune: String) {
+        persist(currentPreferences, tune: oldTune)
+        let restored = VehiclePractice.load(VehiclePractice.key(settings.carName, tune))
+        var next = settings
+        next.steeringRange = restored?.range ?? ""
+        next.assists = restored?.assists ?? ""
+        next.readFromScreen.subtract([.steeringAngle, .assists])
+        if settings.carName == carName || settings.carSpecs == carSpecs {
+            next.carSpecs = restored?.specs ?? ""
+            next.readFromScreen.remove(.car)
+        }
+        write(next)
+    }
+
     private var currentPreferences: SetupPreferences {
         SetupPreferences(speedUnit: speedUnit, speedUnitConfirmed: speedUnitConfirmed,
                          steeringRange: steeringRange, assists: assists, carName: carName, carSpecs: carSpecs,
@@ -38,6 +63,15 @@ struct SetupChecklistOverlay: View {
     }
 
     private func store(_ new: SetupPreferences) {
+        if new.carName != carName {
+            switchProfile(new, from: tune)
+            return
+        }
+        write(new)
+    }
+
+    private func write(_ new: SetupPreferences) {
+        persist(new, tune: tune)
         // Write only what changed: a speed-unit write resets the analyzer.
         if new.speedUnit != speedUnit { speedUnit = new.speedUnit }
         if new.speedUnitConfirmed != speedUnitConfirmed { speedUnitConfirmed = new.speedUnitConfirmed }
@@ -77,6 +111,7 @@ struct SetupChecklistOverlay: View {
         .padding(.top, top)
         .padding(.trailing, 34 * hudScale)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .onChange(of: tune) { old, _ in switchProfile(currentPreferences, from: old) }
         .task { await watch() }
         .onDisappear { analyzer.setKeepsLatestFrame(false) }
     }

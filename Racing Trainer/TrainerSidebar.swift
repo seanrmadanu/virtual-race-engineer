@@ -6,6 +6,11 @@ struct TrainerSidebar: View {
     @AppStorage("coach.voiceMuted") private var voiceMuted = true
     @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
     @AppStorage("coach.voiceBends") private var voiceBends = true
+    @AppStorage("practice.tune") private var tune = "Stock"
+    @AppStorage("practice.observe") private var observe = false
+    @AppStorage("practice.goal") private var goal = "Off"
+    @AppStorage("setup.carName") private var car = ""
+    @State private var draft = ""
     @Binding var gameVolume: Double
     @Binding var gameMuted: Bool
     let gameAudioAvailable: Bool
@@ -22,6 +27,24 @@ struct TrainerSidebar: View {
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text("The wheel illustrates direction. It is not a calibrated steering angle.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            DisclosureGroup("Vehicle coaching") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(car.isEmpty ? "Choose a car in Setup to save calibration." : car + " · " + tune)
+                    TextField("Tune name", text: $draft)
+                        .onAppear { draft = tune }
+                    Button("Use tune") {
+                        let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        tune = name.isEmpty ? "Stock" : name
+                        draft = tune
+                    }.disabled(car.isEmpty)
+                    Toggle("Observe speed changes", isOn: $observe).disabled(car.isEmpty)
+                    Picker("Focus", selection: $goal) {
+                        ForEach(["Off", "Line", "Pace", "Balanced"], id: \.self) { Text($0) }
+                    }
+                    Text("Experimental estimates from gameplay. Confirm units in Setup. No pedal or tire sensors.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.padding(.top, 8)
             }
             Divider()
             VStack(alignment: .leading, spacing: 12) {
