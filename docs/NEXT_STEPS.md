@@ -18,3 +18,14 @@ Task numbers refer to the original 42-item plan. Keep build results separate fro
 - Select **Line** or **Balanced** on an unmarked stretch. The white center guide needs two visible road edges. It must disappear with insufficient evidence. A center-only fallback cannot justify a brake cue.
 - Confirm speed units for each new source. Select the car and tune, enable observation, then compare multiple left and right turns. Personalized lead time uses recent isolated corners for that car and tune. A lane offset is a visual proxy and does not establish tire slip.
 - Keep both original training recordings in development. Follow the [private dataset guide](../Training/practice/README.md) for separate evaluation drives and optional measured controls.
+
+## Playback diagnostics when native decoding fails
+
+With Xcode and FFmpeg installed, run from the repository root on a 16:9 recording. Save the output locally.
+
+```sh
+mkdir -p data
+scripts/check-raw-guidance.sh data/gameplay.mp4 371 34 reference-video2-v1 km/h > data/turn.csv
+```
+
+This sends 10 decoded frames per second through the app analyzer. It checks direction consistency and warning suppression, and simulates six wheel animation ticks between frames at the default range. The degree increments describe the simulated wheel, not measured display frames or the driver's physical wheel. Timestamps are sample positions relative to the requested start. The summary distinguishes visible speed digits from trusted coaching speed. Zero trusted samples means braking could not be evaluated. Even with trusted samples, brake timing requires independent labels. Use the native player separately to check the file picker, actual presentation and audio.
