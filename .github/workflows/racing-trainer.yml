@@ -1,0 +1,42 @@
+name: Compile Racing Trainer
+on:
+  push:
+    branches: [codex/racing-trainer-phases-1-6]
+    paths: ['Racing Trainer/**', 'Racing Trainer.xcodeproj/**', '.github/workflows/racing-trainer.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compile macOS release without a developer certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          import glob, re
+          def version(path):
+              return tuple(map(int, re.findall(r'\d+', path)))
+          print(max(glob.glob('/Applications/Xcode_[0-9]*.app'), key=version)+'/Contents/Developer')
+          PY
+          )"
+          xcodebuild -version
+          xcodebuild -quiet -project 'Racing Trainer.xcodeproj' -scheme 'Racing Trainer' \
+            -configuration Release -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/Build" \
+            CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= build
+          cd "$RUNNER_TEMP/Build/Build/Products/Release"
+          ditto -c -k --keepParent 'Racing Trainer.app' "$RUNNER_TEMP/Racing-Trainer.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Racing-Trainer-macOS
+          path: ${{ runner.temp }}/Racing-Trainer.zip
+          if-no-files-found: error
+          retention-days: 14
