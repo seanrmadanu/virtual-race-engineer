@@ -14,7 +14,7 @@ struct SteeringWheelTargetView: View {
     @State private var rotation = 0.0
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: isSettled)) { context in
+        TimelineView(.animation(paused: isSettled)) { context in
             SteeringWheelArtwork(rotation: rotationOverride ?? rotation, accent: accent,
                                  diameter: diameter, isAvailable: targetDegrees != nil || rotationOverride != nil)
                 .onChange(of: context.date, initial: true) { _, _ in
@@ -75,14 +75,14 @@ struct SteeringWheelShape: View {
     let rotation: Double
 
     /// Measured on the 1254 px source: rim spans x 47...1205, hub at y 678.
-    private static let rimFraction: CGFloat = 1158.0 / 1254.0
+    private static let rimFraction: CGFloat = WheelArtworkLayout.rimFraction
 
     /// Hub-to-rim-top distance and the farthest opaque pixel from the hub,
     /// both as fractions of the rim diameter.
     static let hubToRimTop: CGFloat = 629.0 / 1158.0
     static let turningRadius: CGFloat = 640.0 / 1158.0
-    private static let hubAnchor = UnitPoint(x: 0.5, y: 678.0 / 1254.0)
-    private static let rimTopFraction: CGFloat = 95.0 / 1254.0
+    private static let hubAnchor = UnitPoint(x: 0.5, y: WheelArtworkLayout.hubFraction)
+    private static let rimTopFraction: CGFloat = WheelArtworkLayout.rimTopFraction
 
     var body: some View {
         let size = diameter / Self.rimFraction

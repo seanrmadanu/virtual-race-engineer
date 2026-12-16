@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import AVFoundation
 
 // MARK: - Layout Preferences
 
@@ -252,9 +253,9 @@ enum WheelPlacement {
     static let hubYKey = "hud.wheel.hubY"
     static let sizeKey = "hud.wheel.size"
 
-    static let defaultCenterX = 0.5
-    static let defaultSize = 0.3325
-    static let defaultHubY = 0.8012
+    static let defaultCenterX = WheelArtworkLayout.centerX
+    static let defaultSize = WheelArtworkLayout.diameter
+    static let defaultHubY = WheelArtworkLayout.hubY
 
     static let sizeRange = 0.12...0.9
 }
@@ -267,6 +268,7 @@ struct HUDLayoutMenu<MenuLabel: View>: View {
 
     @AppStorage(PathRibbon.storageKey)
     private var pathRibbon = PathRibbon.chase
+    @AppStorage(TurnInRule.preferenceKey) private var turnNowFromMinimap = true
 
     @ViewBuilder let label: () -> MenuLabel
 
@@ -292,6 +294,8 @@ struct HUDLayoutMenu<MenuLabel: View>: View {
 
             Divider()
 
+            Toggle("Turn Now Cues (Experimental)", isOn: $turnNowFromMinimap)
+            Divider()
             Button(editor.isAdjustingWheel ? "Finish Adjusting Wheel" : "Adjust Steering Wheel…") {
                 editor.isAdjustingWheel.toggle()
                 editor.testRotation = 0
@@ -315,8 +319,13 @@ struct TrainerCoachHUD: View {
     /// Where the video sits in the container. The wheel is clipped to it so
     /// nothing of the wheel shows in the letterbox strip.
     let videoRect: CGRect
+    var isPaused = false
 
     @State private var sessionStart = Date()
+    @State private var voice = TurnSpeaker()
+    @AppStorage("coach.voiceMuted") private var voiceMuted = true
+    @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
+    @AppStorage("coach.voiceBends") private var voiceBends = true
 
     @AppStorage(WheelPlacement.centerXKey) private var wheelCenterX = WheelPlacement.defaultCenterX
     @AppStorage(WheelPlacement.hubYKey) private var wheelHubY = WheelPlacement.defaultHubY
@@ -353,24 +362,33 @@ struct TrainerCoachHUD: View {
                 currentUptime: ProcessInfo.processInfo.systemUptime,
                 now: context.date
             )
+            .onChange(of: context.date, initial: true) { _, _ in
+                let enabled = !voiceMuted && !isPaused && showsNavigationCard && voiceVolume > 0
+                voice.tick(analyzer.turnGuidance, volume: enabled ? voiceVolume : 0, bends: voiceBends)
+            }
+            .onChange(of: voiceMuted || isPaused || !showsNavigationCard || voiceVolume <= 0) { _, disabled in
+                if disabled { voice.stop() }
+            }
+            .onDisappear { voice.stop() }
         }
     }
 
     @ViewBuilder
     private func content(currentUptime: TimeInterval, now: Date) -> some View {
         let liveTurn = analyzer.turnGuidance
-        let turnIsFresh = liveTurn.isFresh(at: currentUptime)
+        let guidanceTime = GuidanceDisplayClock.time(now: currentUptime, guidance: liveTurn, isPaused: isPaused)
+        let turnIsFresh = liveTurn.isFresh(at: guidanceTime)
         let scale = Self.layoutScale(for: containerSize)
         let width = containerSize.width
         let height = containerSize.height
         let editor = HUDLayoutEditor.shared
-        let wheelDiameter = height * wheelSize
-        let wheelHub = CGPoint(x: width * wheelCenterX, y: height * wheelHubY)
+        let wheelDiameter = videoRect.height * wheelSize
+        let wheelHub = CGPoint(x: videoRect.minX + videoRect.width * wheelCenterX, y: videoRect.minY + videoRect.height * wheelHubY)
 
         ZStack {
             if showsPathHighlight {
-                RoadLineOverlay(observation: analyzer.roadLines, time: currentUptime, videoRect: videoRect,
-                                camera: RoadCameraMode(rawValue: pathRibbon.rawValue) ?? .chase)
+                RoadLineOverlay(observation: analyzer.roadDisplay, time: currentUptime, videoRect: videoRect,
+                                camera: RoadCameraMode(rawValue: pathRibbon.rawValue) ?? .chase, isPaused: isPaused)
                 .mask(alignment: .topLeading) {
                     Rectangle()
                         .frame(width: videoRect.width, height: videoRect.height)
@@ -382,7 +400,7 @@ struct TrainerCoachHUD: View {
             if showsSteeringWheel || editor.isAdjustingWheel {
                 SteeringWheelTargetView(
                     targetDegrees: SteeringWheelTarget.degrees(
-                        turn: liveTurn, at: currentUptime),
+                        turn: liveTurn, at: guidanceTime),
                     sourceSessionID: liveTurn.sourceSessionID,
                     accent: turnIsFresh && liveTurn.cue.stage != .unavailable ? HUDPalette.amber : HUDPalette.inactive,
                     diameter: wheelDiameter,
@@ -408,7 +426,7 @@ struct TrainerCoachHUD: View {
 
             if showsNavigationCard {
                 NavigationCardView(turnCue: turnIsFresh ? liveTurn.cue : nil,
-                    waitingDetail: liveTurn.waitingMessage(at: currentUptime))
+                    waitingDetail: liveTurn.waitingMessage(at: guidanceTime), isPaused: isPaused)
                     .fixedSize()
                     .overlayHighlight(.navigationCard, highlightsItems)
                     .scaleEffect(scale, anchor: .top)
@@ -429,13 +447,13 @@ struct TrainerCoachHUD: View {
             }
 
             if showsSpeed {
-                SpeedCardView(speed: analyzer.detectedSpeed, unit: analyzer.detectedSpeedUnit)
+                SpeedCardView(points: analyzer.speedTrace, unit: analyzer.detectedSpeedUnit,
+                              now: isPaused ? (analyzer.speedTrace.last?.time ?? currentUptime) : currentUptime)
                     .fixedSize()
                     .overlayHighlight(.speed, highlightsItems)
-                    .scaleEffect(scale, anchor: .bottomLeading)
-                    .padding(.leading, width * 0.138)
-                    .padding(.bottom, bottomInset(scale: scale))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .scaleEffect(videoRect.width / 1440)
+                    .position(x: videoRect.minX + videoRect.width * 0.737,
+                              y: videoRect.minY + videoRect.height * 0.88)
                     .allowsHitTesting(false)
             }
 
@@ -452,10 +470,6 @@ struct TrainerCoachHUD: View {
         .frame(width: width, height: height)
     }
 
-    /// Keeps the bottom cards clear of the preview's control button row.
-    private func bottomInset(scale: CGFloat) -> CGFloat {
-        max(40 * scale, 62)
-    }
 }
 
 // MARK: - Palette
@@ -520,13 +534,17 @@ private extension View {
 private struct NavigationCardView: View {
     let turnCue: TurnGuidanceSample?
     let waitingDetail: String?
+    var isPaused = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var instruction: String { turnCue?.title ?? "Guidance unavailable" }
     private var isAvailable: Bool { turnCue.map { $0.stage != .unavailable } ?? false }
     private var isTurnNow: Bool { turnCue?.stage == .turnNow }
+    private var needsRoute: Bool { turnCue?.waitingFor == .routeBehind }
+    private var highlighted: Bool { isTurnNow || needsRoute }
     private var symbol: String {
+        if needsRoute { return "exclamationmark.triangle.fill" }
         guard let turnCue, isAvailable else { return "ellipsis" }
         switch turnCue.primaryDirection {
         case "straight": return "arrow.up"
@@ -536,7 +554,7 @@ private struct NavigationCardView: View {
         }
     }
     private var foreground: Color {
-        isTurnNow ? HUDPalette.amber : Color.white.opacity(isAvailable ? 1 : 0.75)
+        highlighted ? HUDPalette.amber : Color.white.opacity(isAvailable ? 1 : 0.75)
     }
 
     var body: some View {
@@ -547,7 +565,7 @@ private struct NavigationCardView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(instruction)
-                    .font(.system(size: 28, weight: isTurnNow ? .bold : .semibold))
+                    .font(.system(size: 28, weight: highlighted ? .bold : .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 if let upcoming = turnCue?.upcomingTitle {
@@ -561,6 +579,15 @@ private struct NavigationCardView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if isPaused {
+                Label("Paused", systemImage: "pause.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HUDPalette.label)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(HUDPalette.tile, in: Capsule())
+                    .fixedSize()
+            }
         }
         .foregroundStyle(foreground)
         .padding(.horizontal, 22)
@@ -569,8 +596,8 @@ private struct NavigationCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(isTurnNow ? HUDPalette.amber : HUDPalette.stroke,
-                              lineWidth: isTurnNow ? 2 : 1)
+                .strokeBorder(highlighted ? HUDPalette.amber : HUDPalette.stroke,
+                              lineWidth: highlighted ? 2 : 1)
         }
         .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
         .accessibilityElement(children: .combine)
@@ -613,22 +640,73 @@ private struct SessionPanelView: View {
 
 // MARK: - Speed Card
 
-private struct SpeedCardView: View {
-    let speed: Int?
-    let unit: String?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(speed.map(String.init) ?? "---")
-                .font(.system(size: 50, weight: .medium).monospacedDigit())
-                .foregroundStyle(speed == nil ? HUDPalette.inactive : Color.white)
-            Text((unit ?? "KM/H").uppercased())
-                .font(.hudLabel(11))
-                .tracking(1.0)
-                .foregroundStyle(Color.white.opacity(0.75))
+@MainActor private final class TurnSpeaker {
+    private let synth = AVSpeechSynthesizer()
+    private var gate = SpokenTurnGate()
+    private var session: Int?
+    private var expiration: Task<Void, Never>?
+    func stop() {
+        expiration?.cancel()
+        expiration = nil
+        if synth.isSpeaking || synth.isPaused { synth.stopSpeaking(at: .immediate) }
+    }
+    func tick(_ snapshot: LiveTurnGuidanceSnapshot, volume: Double, bends: Bool) {
+        if session != snapshot.sourceSessionID { stop(); session = snapshot.sourceSessionID }
+        guard volume > 0 else { stop(); return }
+        let result = gate.update(snapshot, at: ProcessInfo.processInfo.systemUptime, includeBends: bends)
+        guard result.active else { stop(); return }
+        if result.phrase != nil { stop() }
+        guard result.phrase != nil || expiration != nil else { return }
+        expiration?.cancel()
+        let deadline = min(snapshot.expiresAt, snapshot.cue.validUntil ?? snapshot.expiresAt,
+                           min(snapshot.sourceFrameUptime, snapshot.cue.evidenceCapturedAt ?? snapshot.sourceFrameUptime) + CoachSafetyPolicy.maximumRouteAge)
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining > 0 else { stop(); return }
+        expiration = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(remaining * 1e9)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.stop()
         }
-        .padding(.horizontal, 22)
-        .frame(minWidth: 180, minHeight: 76)
+        guard let phrase = result.phrase else { return }
+        let utterance = AVSpeechUtterance(string: phrase)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.volume = Float(min(1,volume))
+        synth.speak(utterance)
+    }
+}
+
+private struct SpeedCardView: View {
+    let points: [(time: Double, value: Int)]
+    let unit: String?
+    let now: Double
+    var body: some View {
+        let samples = points.filter { now >= $0.time && now - $0.time <= 6 }
+        let speed = samples.last.flatMap { now - $0.time <= 0.30 ? $0.value : nil }
+        VStack(spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(speed.map(String.init) ?? "–")
+                    .font(.system(size: 38, weight: .semibold).monospacedDigit())
+                Text(unit?.uppercased() ?? "—").font(.hudLabel(12)).foregroundStyle(.secondary)
+            }.foregroundStyle(.white)
+            Canvas { context, size in
+                let values = samples.map { Double($0.value) }
+                let low = max(0, (values.min() ?? 0) - 5)
+                let span = max(30, (values.max() ?? 0) + 5 - low)
+                var path = Path()
+                var previous = -Double.infinity
+                for sample in samples {
+                    let point = CGPoint(x: size.width * (1 - (now - sample.time) / 6),
+                                        y: size.height * (1 - (Double(sample.value) - low) / span))
+                    if sample.time - previous > 0.3 { path.move(to: point) }
+                    else { path.addLine(to: point) }
+                    previous = sample.time
+                }
+                context.stroke(path, with: .color(.mint), lineWidth: 2.5)
+            }.frame(width: 132, height: 35)
+            .accessibilityLabel("Speed over six seconds")
+        }
+        .padding(14)
         .hudPanel(cornerRadius: 18)
     }
 }
@@ -648,12 +726,12 @@ private struct WheelAdjustOverlay: View {
     @State private var dragStart: (x: Double, y: Double)?
     @State private var pinchStart: Double?
 
-    private var width: CGFloat { containerSize.width }
-    private var height: CGFloat { containerSize.height }
+    private var width: CGFloat { videoRect.width }
+    private var height: CGFloat { videoRect.height }
 
     var body: some View {
         @Bindable var editor = HUDLayoutEditor.shared
-        let hub = CGPoint(x: width * centerX, y: height * hubY)
+        let hub = CGPoint(x: videoRect.minX + width * centerX, y: videoRect.minY + height * hubY)
         let turnRadius = height * size * SteeringWheelShape.turningRadius
         // The bottom of the wheel is meant to run off the video; only the
         // sides and top would look chopped mid-turn.
@@ -733,7 +811,7 @@ private struct WheelAdjustOverlay: View {
             HStack(spacing: 8) {
                 Text("Test turn")
                     .font(.system(size: 12))
-                Slider(value: editor.testRotation, in: -360...360, step: 15)
+                Slider(value: editor.testRotation, in: -360...360)
                 Text("\(Int(editor.wrappedValue.testRotation))°")
                     .font(.hudLabel(12))
                     .frame(width: 44, alignment: .trailing)

@@ -1,8 +1,16 @@
 import Foundation
 
-/// A visual restatement of the confirmed navigation instruction. The route's
-/// pixel tangent is not a calibrated steering angle: feeding it to the wheel
-/// made a steady "Follow the bend" cue twitch as its skeleton changed.
+/// Shared geometry for the SwiftUI wheel and video renderer.
+nonisolated enum WheelArtworkLayout {
+    static let centerX = 0.5
+    static let hubY = 0.925
+    static let diameter = 0.56
+    static let rimFraction = 1158.0 / 1254.0
+    static let hubFraction = 678.0 / 1254.0
+    static let rimTopFraction = 95.0 / 1254.0
+}
+
+/// Legacy snapshots without road estimates keep their original illustrative poses.
 nonisolated enum SteeringWheelTarget {
     static let bend = 45.0
     static let turn = 120.0
@@ -15,6 +23,10 @@ nonisolated enum SteeringWheelTarget {
         case .straight, .preview, .headsUp: return 0
         case .following, .turnNow:
             guard ["left", "right"].contains(guidance.cue.direction) else { return nil }
+            if let estimate = guidance.cue.steeringDegrees {
+                guard estimate.isFinite, estimate == 0 || (estimate < 0) == (guidance.cue.direction == "left") else { return nil }
+                return estimate
+            }
             let magnitude = guidance.cue.stage == .turnNow || guidance.cue.currentManeuver == "turn"
                 ? turn : bend
             return guidance.cue.direction == "left" ? -magnitude : magnitude
@@ -28,10 +40,11 @@ nonisolated enum SteeringWheelTarget {
 /// rate; body evaluation itself must never advance this state.
 nonisolated final class SteeringWheelMotion {
     static let holdAfterDropout = 0.4
-    static let maximumSpeed = 420.0
-    static let responsiveness = 8.0
+    static let maximumSpeed = 360.0
+    static let responsiveness = 11.5
 
     private(set) var angle = 0.0
+    private var springTarget = 0.0
     private var velocity = 0.0
     private var lastUpdate: TimeInterval?
     private var missingSince: TimeInterval?
@@ -41,12 +54,15 @@ nonisolated final class SteeringWheelMotion {
                  session: Int = 0) -> Double {
         guard now.isFinite else { return angle }
         if sessionID != session {
-            angle = 0; velocity = 0; lastUpdate = nil; missingSince = nil
+            angle = 0; springTarget = 0; velocity = 0; lastUpdate = nil; missingSince = nil
             sessionID = session
         }
         // Duplicate/backward display timestamps must not rewind the integrator.
         if let lastUpdate, now <= lastUpdate { return angle }
-        let dt = min(now - (lastUpdate ?? now), 1.0 / 20)
+        // The display clock sleeps at rest. Never spend the idle interval
+        // moving toward an instruction that only just appeared.
+        let elapsed = now - (lastUpdate ?? now)
+        let dt = elapsed > 0.05 ? 1.0 / 60 : elapsed
         lastUpdate = now
         let goal: Double
         if let target, target.isFinite {
@@ -55,25 +71,54 @@ nonisolated final class SteeringWheelMotion {
         } else {
             if missingSince == nil { missingSince = now }
             if now - missingSince! < Self.holdAfterDropout {
+                springTarget = angle
                 velocity = 0
                 return angle
             }
             goal = 0
         }
         guard !reduceMotion else {
-            angle = goal; velocity = 0
+            angle = goal; springTarget = goal; velocity = 0
             return angle
         }
-        let omega = Self.responsiveness
-        let displacement = angle - goal
-        let coefficient = velocity + omega * displacement
-        let decay = exp(-omega * dt)
-        let proposed = goal + (displacement + coefficient * dt) * decay
-        velocity = (velocity - omega * coefficient * dt) * decay
-        let step = min(max(proposed - angle, -Self.maximumSpeed * dt), Self.maximumSpeed * dt)
-        angle += step
-        velocity = min(max(velocity, -Self.maximumSpeed), Self.maximumSpeed)
-        if abs(goal - angle) < 0.05 && abs(velocity) < 0.5 { angle = goal; velocity = 0 }
+        // Limit the input speed instead of clipping the drawn angle. This
+        // keeps velocity and acceleration continuous even on a reversal.
+        let distance = goal - springTarget
+        let travel = min(dt, abs(distance) / Self.maximumSpeed)
+        let speed = distance < 0 ? -Self.maximumSpeed : Self.maximumSpeed
+        if travel > 0 { follow(speed: speed, duration: travel) }
+        if travel < dt {
+            springTarget = goal
+            follow(speed: 0, duration: dt - travel)
+        }
+        if springTarget == goal && abs(goal - angle) < 0.05 && abs(velocity) < 0.5 {
+            angle = goal; velocity = 0
+        }
         return angle
+    }
+
+    /// Exact critically damped spring in a frame moving with the target.
+    /// At constant speed its steady-state lag is twice the speed / omega.
+    private func follow(speed: Double, duration dt: Double) {
+        let omega = Self.responsiveness
+        let lag = 2 * speed / omega
+        let displacement = angle - springTarget + lag
+        let relativeVelocity = velocity - speed
+        let coefficient = relativeVelocity + omega * displacement
+        let decay = exp(-omega * dt)
+        springTarget += speed * dt
+        angle = springTarget - lag + (displacement + coefficient * dt) * decay
+        velocity = speed + (relativeVelocity - omega * coefficient * dt) * decay
+    }
+}
+
+/// The clock the HUD judges a cue against. A paused recording sends no frames,
+/// so the wall clock would expire the last cue within a second. While paused,
+/// the cue is judged at the moment it was produced, which keeps the paused
+/// frame's instruction on screen. Live capture is never paused, so a frozen
+/// capture feed still clears its guidance.
+nonisolated enum GuidanceDisplayClock {
+    static func time(now: Double, guidance: LiveTurnGuidanceSnapshot, isPaused: Bool) -> Double {
+        isPaused ? max(guidance.cue.time, guidance.sourceFrameUptime) : now
     }
 }

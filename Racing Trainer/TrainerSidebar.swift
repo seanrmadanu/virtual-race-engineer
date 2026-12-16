@@ -3,6 +3,9 @@ import SwiftUI
 /// Practice controls do not subscribe to the analyzer's high-frequency updates.
 /// Expensive diagnostics are constructed only when their separate sheet opens.
 struct TrainerSidebar: View {
+    @AppStorage("coach.voiceMuted") private var voiceMuted = true
+    @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
+    @AppStorage("coach.voiceBends") private var voiceBends = true
     @Binding var gameVolume: Double
     @Binding var gameMuted: Bool
     let gameAudioAvailable: Bool
@@ -36,6 +39,11 @@ struct TrainerSidebar: View {
             Divider()
             AudioChannelRow(title: "Game Audio", statusText: gameAudioStatus,
                             volume: $gameVolume, isMuted: $gameMuted, controlsEnabled: gameAudioAvailable)
+            Divider()
+            AudioChannelRow(title: "Coach Voice", statusText: voiceMuted ? "Muted" : "Local turn guidance",
+                            volume: $voiceVolume, isMuted: $voiceMuted, controlsEnabled: true)
+            Toggle("Include gentle bends", isOn: $voiceBends)
+                .disabled(voiceMuted)
             Divider()
             Button("Input Diagnostics…", systemImage: "wrench.and.screwdriver", action: onDiagnostics)
                 .controlSize(.large)

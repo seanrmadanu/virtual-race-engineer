@@ -332,6 +332,21 @@ struct ContentView: View {
         }
 
         .onAppear {
+            // The optional demo bundle contains clean gameplay, never rendered
+            // instructions. Use normal playback and compute every cue on device.
+            if let clip = Bundle.main.url(forResource: "Motorfest Demo", withExtension: "mp4"),
+               !CommandLine.arguments.contains("--test-video") {
+                if !loadedArgumentVideo {
+                    loadedArgumentVideo = true
+                    guidanceHUDProfile = "reference-video2-v1"
+                    guidanceSpeedUnit = "km/h"
+                    gameMuted = true
+                    videoFilePlayback.setAudio(volume: gameVolume, muted: true)
+                    captureSession.pauseLiveSourcesForTestPlayback()
+                    videoFilePlayback.load(url: clip)
+                }
+                return
+            }
             captureDevices.start()
 
             captureSession.setGameAudio(
@@ -609,7 +624,7 @@ struct ContentView: View {
                     .windowBackgroundColor
             )
         )
-        .navigationTitle("chatgpt")
+        .navigationTitle("Racing Trainer")
         .navigationSubtitle(sourceStatusText)
         .toolbar {
             windowToolbar
@@ -855,6 +870,7 @@ struct ContentView: View {
     }
 
     private func useLiveCapture() {
+        captureDevices.start()
         guard isUsingVideoFile else {
             return
         }
@@ -890,7 +906,7 @@ struct ContentView: View {
             "Use a local video for analyzer testing"
 
         alert.informativeText =
-            "A YouTube watch link plays inside YouTube's web player, but it does not give chatgpt the raw video frames required by the minimap analyzer. Use a video you own, make a permitted clean full-screen 16:9 recording and open it here, or send the full-screen browser video through OBS Virtual Camera and use Live Capture."
+            "A YouTube watch link plays inside YouTube's web player, but it does not give Racing Trainer the raw video frames required by the minimap analyzer. Use a video you own, make a permitted clean full-screen 16:9 recording and open it here, or send the full-screen browser video through OBS Virtual Camera and use Live Capture."
 
         alert.addButton(
             withTitle:
@@ -1219,6 +1235,15 @@ struct GameplayPreview: View {
             .isReceivingVideo
     }
 
+    /// Only a test video can be paused. A stalled capture feed is not a pause.
+    private var isVideoPaused:
+        Bool {
+
+        isUsingVideoFile &&
+        videoFilePlayback.isReady &&
+        !videoFilePlayback.isPlaying
+    }
+
     private var errorMessage:
         String? {
 
@@ -1430,9 +1455,22 @@ struct GameplayPreview: View {
                             videoRect(
                                 in:
                                     geometry.size
-                            )
+                            ),
+                        isPaused:
+                            isVideoPaused
                     )
                     .zIndex(10)
+
+                    // Above the HUD so its buttons and fields take clicks.
+                    SetupChecklistOverlay(
+                        analyzer:
+                            frameAnalyzer,
+                        containerSize:
+                            geometry.size,
+                        isPaused:
+                            isVideoPaused
+                    )
+                    .zIndex(15)
                 }
 
                 // In the window, route status lives in the sidebar's

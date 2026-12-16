@@ -1,6 +1,43 @@
 import XCTest
 
 final class TurnGuidanceTests: XCTestCase {
+    func testSteeringScalesWithNearRouteAndIgnoresAnUpcomingTurn() throws {
+        for sign in [-1.0, 1.0] {
+            var tracker = TurnGuidanceTracker()
+            func steady(_ degrees: Double, at t: Double) throws -> Double {
+                var cue: TurnGuidanceSample?
+                for i in 0..<10 {
+                    cue = tracker.update(row: headingRow(t + Double(i) / 10, degrees: sign * degrees), session: 1)
+                }
+                return try XCTUnwrap(cue?.steeringDegrees) * sign
+            }
+            let easy = try steady(23, at: 10)
+            let tight = try steady(55, at: 11)
+            let exit = try steady(19, at: 12)
+            XCTAssertGreaterThan(easy, 0)
+            XCTAssertGreaterThan(tight, easy + 10)
+            XCTAssertLessThan(exit, easy)
+            let reset = tracker.update(row: row(13, steps: 12, session: 2), session: 2)
+            XCTAssertNil(reset.steeringDegrees)
+        }
+    }
+
+    func testOnlyRecentAgreeingRoadCurvatureCanAdjustTheEstimate() throws {
+        let path = (0..<18).map { MinimapPoint(x: 0.5 + 0.007 * Double($0), y: 0.8 - 0.015 * Double($0)) }
+        func angle(_ k: Double?, age: Double = 0) throws -> Double {
+            var estimate = RoadSteeringEstimate()
+            var road = RoadLineObservation.unavailable(at: 10 - age, reason: "fixture")
+            road.curvature = k
+            road.bend = RoadBend.direction(for: k)
+            estimate.update(direction: "right", path: path, anchor: path[0], road: road, at: 10)
+            return try XCTUnwrap(estimate.degrees)
+        }
+        let base = try angle(nil)
+        XCTAssertGreaterThan(try angle(0.013), base)
+        XCTAssertEqual(try angle(-0.013), base)
+        XCTAssertEqual(try angle(0.013, age: 0.4), base)
+    }
+
     func testStraighteningKinkCannotBecomeAnOppositeNextTurn() {
         // A compact route-end kink straightens, then the actual junction bends
         // left. Mirror it as well; this is not a timestamp-specific exception.
@@ -225,6 +262,42 @@ final class TurnGuidanceTests: XCTestCase {
         }
     }
 
+    func testTurnNowMeasuredFromTheVisibleRouteWorksWithARealMarkerGap() {
+        // In real footage the player marker hides the first 0.05 to 0.09 of
+        // the route, so the anchor is never on the route's first point.
+        func run(_ rule: TurnInRule, road: String, speed: Double = 100) -> [TurnGuidanceSample] {
+            var tracker = TurnGuidanceTracker()
+            tracker.rule = rule
+            return (0...18).map { i in
+                var input = row(10 + Double(i) / 10, steps: max(2, 14 - i), speed: speed)
+                var observations = input.observations
+                observations["geometry"] = replacingValue(observations["geometry"]) { $0.playerAnchor = [0.5, 0.92] }
+                if road == "none" { observations.removeValue(forKey: "road") }
+                if road == "opposite" { observations["road"] = replacingValue(observations["road"]) { $0.road = self.road(input.time, sign: -1) } }
+                input = CoachHistoryRow(time: input.time, observations: observations, ages: [:])
+                return tracker.update(row: input, session: 1)
+            }
+        }
+        func cues(_ samples: [TurnGuidanceSample]) -> Int { samples.filter { $0.stage == .turnNow && $0.isCueStart }.count }
+        // The original rule: the marker's own size keeps Turn Now from ever firing.
+        XCTAssertEqual(cues(run(TurnInRule(), road: "same")), 0)
+        let fromRoute = LiveTurnGuidancePipeline.rule(turnNowFromMinimap: true)
+        XCTAssertEqual(fromRoute, TurnInRule(measuresFromVisibleRoute: true, roadMustAgree: false))
+        XCTAssertEqual(LiveTurnGuidancePipeline.rule(turnNowFromMinimap: false), TurnInRule())
+        // Measured from where the route appears: one cue, with or without a road reading...
+        XCTAssertEqual(cues(run(fromRoute, road: "same")), 1)
+        XCTAssertEqual(cues(run(fromRoute, road: "none")), 1)
+        // ...but a road that bends the other way stops it, and so does standing still.
+        XCTAssertEqual(cues(run(fromRoute, road: "opposite")), 0)
+        XCTAssertEqual(cues(run(fromRoute, road: "none", speed: 0)), 0)
+        // The rule survives the tracker's own resets (a seek, a new source).
+        var tracker = TurnGuidanceTracker()
+        tracker.rule = fromRoute
+        _ = tracker.update(row: row(10, steps: 12), session: 1)
+        _ = tracker.update(row: row(5, steps: 12), session: 2)
+        XCTAssertEqual(tracker.rule, fromRoute)
+    }
+
     func testCurrentBendDoesNotRequireEarlierNowAndStopsOnExit() {
         var tracker = TurnGuidanceTracker()
         let samples = (0..<10).map { tracker.update(row: row(10 + Double($0) / 10, steps: 2), session: 1) }
@@ -430,4 +503,23 @@ final class TurnGuidanceTests: XCTestCase {
         }
     }
 
+}
+
+final class GentleBendTests: XCTestCase {
+    func testResampledBendAndOpposingEvidence() throws {
+        for sign in [-1.0, 1.0] {
+            let angle = sign * 19
+            let radians = angle * Double.pi / 180
+            let near = RouteTurnSelector.NearRoute(bearing: 1, startGap: 0.075, tangent: angle)
+            for step in [0.009, 0.018] {
+                let path = (0..<21).map { i in
+                    MinimapPoint(x: 0.5 + sin(radians)*step*Double(i), y: 0.7 - cos(radians)*step*Double(i))
+                }
+                XCTAssertEqual(try XCTUnwrap(TurnGuidanceTracker.gentleHeading(path, near: near)), angle, accuracy: 0.001)
+                let opposite = RouteTurnSelector.NearRoute(bearing: 0, startGap: 0.075, tangent: -angle)
+                XCTAssertNil(TurnGuidanceTracker.gentleHeading(path, near: opposite))
+                XCTAssertNil(TurnGuidanceTracker.gentleHeading(Array(path.prefix(4)), near: near))
+            }
+        }
+    }
 }

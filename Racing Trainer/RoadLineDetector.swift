@@ -37,6 +37,14 @@ nonisolated struct RoadLineObservation: Codable, Equatable, Sendable {
     /// Every marking found in this frame, including ones beyond the lane.
     /// Optional so older review bundles still decode.
     var markings: [RoadMarking]? = nil
+    /// The road's own edges, where its surface (not its paint) shows them.
+    /// Optional, like the two below, so older review bundles still decode.
+    var surface: RoadSurfaceEdges? = nil
+    /// Sideways swing of the road ahead, read from two road features (see
+    /// `RoadBend`); positive is right. nil when fewer than two were usable.
+    var curvature: Double? = nil
+    /// "left", "right" or "straight" when `curvature` is clear; nil when it is not.
+    var bend: String? = nil
 
     static func unavailable(at time: Double, reason: String) -> Self {
         Self(capturedAt: time, left: [], right: [], confidence: 0, reason: reason)
@@ -72,9 +80,23 @@ nonisolated struct RoadLineObservation: Codable, Equatable, Sendable {
         return nil
     }
 
+    /// Which way the road bends at the car, for guidance: from the painted
+    /// lane when both its lines reach far enough, otherwise from any two road
+    /// features. A "straight" reading from those features is not passed on:
+    /// at a junction the road carries on straight while the route turns off
+    /// it, so a straight road ahead cannot overrule the minimap.
+    var currentBendDirection: String {
+        let lane = laneBendDirection
+        return lane != "unknown" ? lane : seesBend ? bend! : "unknown"
+    }
+    private var seesBend: Bool { bend == "left" || bend == "right" }
+    /// The road view has something guidance can use.
+    var hasBendEvidence: Bool { hasCorridor || seesBend }
+    var evidenceConfidence: Double { seesBend ? max(confidence, 0.7) : confidence }
+
     /// Near-road curvature, rejecting a merely slanted straight perspective.
     /// Wide, paired paint support is required; a single line cannot confirm entry.
-    var currentBendDirection: String {
+    var laneBendDirection: String {
         guard hasCorridor, let first = left.first, let last = left.last,
               first.y <= 0.50, last.y >= 0.70 else { return "unknown" }
         guard let far = corridorCenter(at: 0.50), let middle = corridorCenter(at: 0.60),
@@ -123,7 +145,7 @@ nonisolated struct RoadLineDetector {
     }
 
     /// The player's car and its shadow in the chase camera, in frame fractions.
-    static let chaseCarRegion = CGRect(x: 0.335, y: 0.45, width: 0.33, height: 0.55)
+    static let chaseCarRegion = CGRect(x: 0.315, y: 0.45, width: 0.37, height: 0.55)
 
     /// HUD, wheel inset and (chase camera) the player's car never contain road paint.
     static func isExcluded(x nx: Double, y ny: Double, camera: RoadCameraMode) -> Bool {
@@ -254,9 +276,10 @@ nonisolated struct RoadLineDetector {
         return result
     }
 
-    /// Asphalt is grey to warm grey; grass and foliage are strongly yellow-green.
+    /// Asphalt is grey to warm grey; grass and foliage are strongly yellow-green,
+    /// and sky is strongly blue (bright sky beside a palm trunk is not road).
     private static func roadLike(lum: Float, yel: Float) -> Bool {
-        (55...205).contains(lum) && yel < 26
+        (55...205).contains(lum) && yel < 26 && yel > -30
     }
 
     // MARK: Fitting
@@ -277,7 +300,10 @@ nonisolated struct RoadLineDetector {
     /// Sequential RANSAC: repeatedly take the best-supported curve and remove its
     /// pixels. Hypotheses come from two nearby paint pixels, refined to a
     /// quadratic. Deterministic sampling keeps results reproducible.
-    func fitMarkings(_ points: [RoadPaintCandidate]) -> [Curve] {
+    /// `priors` (usually last frame's lines) are tried as hypotheses in every
+    /// round before random ones, so a line seen a moment ago is found again
+    /// whenever this frame's paint still supports it.
+    func fitMarkings(_ points: [RoadPaintCandidate], priors: [Curve] = []) -> [Curve] {
         let sorted = points.sorted { $0.y < $1.y }
         let n = sorted.count
         guard n >= 8 else { return [] }
@@ -294,27 +320,34 @@ nonisolated struct RoadLineDetector {
         while curves.count < 7, failures < 5 {
             let pool = (0..<n).filter { alive[$0] }
             guard pool.count >= 8 else { break }
-            var bestScore = 0.0, bestModel: Quadratic?, bestRun = (start: 0.0, end: 0.0)
+            var bestScore = 0.0, bestModel: Quadratic?, bestRun = (start: 0.0, end: 0.0), bestFromPrior = false
             xs.withUnsafeBufferPointer { xs in ys.withUnsafeBufferPointer { ys in
             bins.withUnsafeBufferPointer { bins in tolerances.withUnsafeBufferPointer { tolerances in
             pool.withUnsafeBufferPointer { pool in
-                for _ in 0..<160 {
-                    let p = pool[next(pool.count)]
-                    var q = p
-                    for _ in 0..<6 {
-                        let candidate = pool[next(pool.count)]
-                        let dy = abs(ys[candidate] - ys[p])
-                        if dy >= 0.025 && dy <= 0.20 { q = candidate; break }
-                    }
-                    guard q != p else { continue }
-                    let slope = (xs[q] - xs[p]) / (ys[q] - ys[p])
-                    guard abs(slope) < 4 else { continue }
-                    var sums = QuadraticSums()
-                    for i in pool where abs(xs[i] - (xs[p] + slope * (ys[i] - ys[p]))) <= tolerances[i] * 2.5 {
-                        sums.add(x: xs[i], y: ys[i])
+                for k in 0..<(priors.count + 160) {
+                    let model: Quadratic
+                    if k < priors.count {
+                        model = Quadratic(a: priors[k].a, b: priors[k].b, c: priors[k].c)
+                    } else {
+                        let p = pool[next(pool.count)]
+                        var q = p
+                        for _ in 0..<6 {
+                            let candidate = pool[next(pool.count)]
+                            let dy = abs(ys[candidate] - ys[p])
+                            if dy >= 0.025 && dy <= 0.20 { q = candidate; break }
+                        }
+                        guard q != p else { continue }
+                        let slope = (xs[q] - xs[p]) / (ys[q] - ys[p])
+                        guard abs(slope) < 4 else { continue }
+                        var sums = QuadraticSums()
+                        for i in pool where abs(xs[i] - (xs[p] + slope * (ys[i] - ys[p]))) <= tolerances[i] * 2.5 {
+                            sums.add(x: xs[i], y: ys[i])
+                        }
+                        guard sums.count >= 6, let solved = sums.solve() else { continue }
+                        model = solved
                     }
                     // Perspective: paint heads toward the horizon, never sideways.
-                    guard sums.count >= 6, let model = sums.solve(), abs(model.b) < 4, abs(model.c) < 12 else { continue }
+                    guard abs(model.b) < 4, abs(model.c) < 12 else { continue }
                     // Longest stretch of inliers without a gap longer than dashed-line spacing.
                     var runBins = 0, runStart = 0.0, lastY = 0.0, lastBin = Int.min
                     var bestBins = 0, bestStart = 0.0, bestEnd = 0.0
@@ -328,18 +361,21 @@ nonisolated struct RoadLineDetector {
                         lastY = ys[i]
                     }
                     if runBins > bestBins { bestBins = runBins; bestStart = runStart; bestEnd = lastY }
-                    guard bestBins >= 8 else { continue }
+                    // A line seen a moment ago needs less paint to be found again.
+                    guard bestBins >= (k < priors.count ? Self.priorRows : 8) else { continue }
                     // Favour many supported rows packed densely, over long sparse alignments.
                     let spanned = Double(Self.rowBin(bestEnd) - Self.rowBin(bestStart) + 1)
                     let score = Double(bestBins) * min(1, Double(bestBins) / spanned / 0.6)
-                    if score > bestScore { bestScore = score; bestModel = model; bestRun = (bestStart, bestEnd) }
+                    if score > bestScore {
+                        bestScore = score; bestModel = model; bestRun = (bestStart, bestEnd); bestFromPrior = k < priors.count
+                    }
                 }
             }}}}}
             guard let model = bestModel else { break }
             let support = pool.filter {
                 abs(xs[$0] - model.x(ys[$0])) <= tolerances[$0] && ys[$0] >= bestRun.start && ys[$0] <= bestRun.end
             }
-            guard let curve = refine(support.map { sorted[$0] }) else {
+            guard let curve = refine(support.map { sorted[$0] }, minimumRows: bestFromPrior ? Self.priorRows : 8) else {
                 // Discard this support and keep looking for other stripes.
                 failures += 1
                 for i in support { alive[i] = false }
@@ -374,16 +410,23 @@ nonisolated struct RoadLineDetector {
         }
     }
 
-    private func refine(_ inliers: [RoadPaintCandidate]) -> Curve? {
+    /// Rows of paint needed to re-find a line that was seen on the previous frame.
+    static let priorRows = 5
+
+    private func refine(_ inliers: [RoadPaintCandidate], minimumRows: Int = 8) -> Curve? {
         // One median per image row prevents a bright patch dominating the fit.
         let grouped = Dictionary(grouping: inliers, by: { Self.rowBin($0.y) })
         let medians = grouped.values.map { group -> RoadPaintCandidate in
             let sorted = group.sorted { $0.x < $1.x }; return sorted[sorted.count / 2]
         }.sorted { $0.y < $1.y }
-        guard medians.count >= 8, let first = medians.first, let last = medians.last,
-              last.y - first.y >= 0.06 else { return nil }
+        guard medians.count >= minimumRows, let first = medians.first, let last = medians.last,
+              last.y - first.y >= (minimumRows < 8 ? 0.04 : 0.06) else { return nil }
         guard let model = Self.leastSquares(medians) else { return nil }
         guard abs(model.b) < 4, abs(model.c) < 12 else { return nil }
+        // Lane paint heads toward the horizon along its whole length; the game's
+        // floating GPS ribbon and shadows across the road run nearly sideways.
+        let steepest = [first.y, (first.y + last.y) / 2, last.y].map { abs(model.b + 2 * model.c * ($0 - 0.6)) }.max()!
+        guard steepest < 3 else { return nil }
         // Paint support must be spread along the curve, not one clump, and
         // dense enough for a solid or dashed stripe rather than scattered glints.
         let covered = Set(medians.map { Int(($0.y - first.y) / (last.y - first.y) * 4.999) })
@@ -426,7 +469,19 @@ nonisolated struct RoadLineDetector {
         guard candidates.count <= 6000 else {
             return .unavailable(at: time, reason: "Too many bright edges to isolate road paint")
         }
-        var curves = fitMarkings(candidates)
+        let usable = markingCurves(candidates)
+        guard !usable.isEmpty else {
+            return .unavailable(at: time, reason: "Road markings are not established")
+        }
+        let sides = laneSides(usable)
+        return lane(markings: usable, left: sides.left.first, right: sides.right.first, at: time)
+    }
+
+    /// Fitted paint lines worth showing: duplicates (double centre lines) merged,
+    /// and only curves that stay inside the frame.
+    func markingCurves(_ candidates: [RoadPaintCandidate], priors: [Curve] = []) -> [Curve] {
+        guard (10...6000).contains(candidates.count) else { return [] }
+        var curves = fitMarkings(candidates, priors: priors)
         // A double centre line is one boundary: keep the stronger of near-parallel twins.
         curves.sort { $0.rows > $1.rows }
         var kept: [Curve] = []
@@ -441,10 +496,37 @@ nonisolated struct RoadLineDetector {
             }
             if !duplicate { kept.append(curve) }
         }
-        let usable = kept.filter { curve in
+        return kept.filter { curve in
             stride(from: curve.minY, through: curve.maxY, by: (curve.maxY - curve.minY) / 8)
                 .allSatisfy { (0.0...1.0).contains(curve.x($0)) }
         }
+    }
+
+    /// Where a line passes the car's row, extrapolating only linearly from its
+    /// nearest supported row.
+    static func sideX(_ curve: Curve) -> Double {
+        let reference = 0.72, y = min(reference, curve.maxY)
+        return curve.x(y) + curve.slope(y) * (reference - y)
+    }
+
+    /// Lines that can bound the car's lane, nearest to the car first. A
+    /// boundary converges toward the horizon: left markings run down-left.
+    func laneSides(_ curves: [Curve]) -> (left: [Curve], right: [Curve]) {
+        let carX = 0.5, reference = 0.72
+        // Short fragments (car body edges, patches) can be drawn but never bound the lane.
+        let long = curves.filter { $0.maxY - $0.minY >= 0.10 }
+        let left = long.filter { Self.sideX($0) < carX - 0.02 && $0.slope(min(reference, $0.maxY)) < -0.05 }
+            .sorted { Self.sideX($0) > Self.sideX($1) }
+        let right = long.filter { Self.sideX($0) > carX + 0.02 && $0.slope(min(reference, $0.maxY)) > 0.05 }
+            .sorted { Self.sideX($0) < Self.sideX($1) }
+        return (left, right)
+    }
+
+    /// Builds the observation from chosen lane boundaries; every curve is listed as a marking.
+    /// `keepPaired`: these two lines formed the lane on the previous frame, so a
+    /// shorter overlap is enough to keep them paired (hysteresis).
+    func lane(markings usable: [Curve], left: Curve?, right: Curve?, at time: Double,
+              keepPaired: Bool = false) -> RoadLineObservation {
         let markings = usable.map { curve in
             RoadMarking(color: curve.color, points: (0..<16).map { i -> RoadPoint in
                 let y = curve.minY + Double(i) / 15 * (curve.maxY - curve.minY)
@@ -454,20 +536,6 @@ nonisolated struct RoadLineDetector {
         guard !usable.isEmpty else {
             return .unavailable(at: time, reason: "Road markings are not established")
         }
-
-        // Classify by side of the car, measured low in the frame where the car is.
-        let carX = 0.5, reference = 0.72
-        func sideX(_ curve: Curve) -> Double {
-            // Extrapolate only linearly from the nearest supported row.
-            let y = min(reference, curve.maxY)
-            return curve.x(y) + curve.slope(y) * (reference - y)
-        }
-        // A boundary converges toward the horizon: left markings run down-left.
-        let leftCandidates = usable.filter { sideX($0) < carX - 0.02 && $0.slope(min(reference, $0.maxY)) < -0.05 }
-        let rightCandidates = usable.filter { sideX($0) > carX + 0.02 && $0.slope(min(reference, $0.maxY)) > 0.05 }
-        let left = leftCandidates.max { sideX($0) < sideX($1) }
-        let right = rightCandidates.min { sideX($0) < sideX($1) }
-
         func sampled(_ curve: Curve, from start: Double, to end: Double) -> [RoadPoint] {
             (0..<16).map { i -> RoadPoint in
                 let y = start + Double(i) / 15 * (end - start)
@@ -488,13 +556,14 @@ nonisolated struct RoadLineDetector {
                 reason: "One lane boundary · lane width unresolved", markings: markings)
         }
         let start = max(left.minY, right.minY), end = min(left.maxY, right.maxY)
+        // Both boundaries stay visible even when they cannot be paired into a
+        // lane; each is sampled over its own rows, so `hasCorridor` stays false.
         func single(_ reason: String) -> RoadLineObservation {
-            let stronger = left.rows >= right.rows ? left : right
-            let edge = sampled(stronger, from: stronger.minY, to: stronger.maxY)
-            return RoadLineObservation(capturedAt: time, left: stronger == left ? edge : [],
-                right: stronger == right ? edge : [], confidence: 0.6, reason: reason, markings: markings)
+            RoadLineObservation(capturedAt: time, left: sampled(left, from: left.minY, to: left.maxY),
+                right: sampled(right, from: right.minY, to: right.maxY), confidence: 0.6, reason: reason,
+                markings: markings)
         }
-        guard end - start >= 0.07 else { return single("Lane boundaries do not overlap enough") }
+        guard end - start >= (keepPaired ? 0.035 : 0.07) else { return single("Lane boundaries do not overlap enough") }
         var l: [RoadPoint] = [], r: [RoadPoint] = []
         for index in 0..<16 {
             let y = start + Double(index) / 15 * (end - start)
@@ -505,7 +574,7 @@ nonisolated struct RoadLineDetector {
             l.append(RoadPoint(x: lx, y: y)); r.append(RoadPoint(x: rx, y: y))
         }
         let nearWidth = r.last!.x - l.last!.x, farWidth = r[0].x - l[0].x
-        guard nearWidth > farWidth * 1.15 else { return single("Lane does not widen toward the car") }
+        guard nearWidth > farWidth * (keepPaired ? 1.05 : 1.15) else { return single("Lane does not widen toward the car") }
         let confidence = min(0.92, 0.50 + min(end - start, 0.22) + min(rowConfidence(left), rowConfidence(right)))
         return RoadLineObservation(capturedAt: time, left: l, right: r, confidence: confidence,
             reason: "Lane boundaries from road paint · experimental, not a racing line", markings: markings)

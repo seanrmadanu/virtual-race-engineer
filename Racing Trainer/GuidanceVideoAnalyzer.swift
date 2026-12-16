@@ -8,6 +8,7 @@ nonisolated struct GuidanceAnalysisConfiguration: Codable, Sendable {
     var hudProfile = "motorfest-standard-v1"
     var speedUnit = "km/h"
     var camera = RoadCameraMode.chase
+    var turnNowFromMinimap: Bool? = TurnInRule.enabled
 }
 
 nonisolated enum ReviewFileIdentity {
@@ -26,7 +27,7 @@ nonisolated enum ReviewFileIdentity {
 /// Native offline analysis, owned serially by this actor. UI never shells out
 /// to Python or reuses predictions from a different recording.
 actor GuidanceVideoAnalyzer {
-    static let version = "guidance-route-v3-road-lines-v1-turn-timing-v5-corner-technique-v1-linked-turns-v1"
+    static let version = "guidance-route-v3-road-lines-v2-turn-timing-v6-corner-technique-v1-linked-turns-v1"
 
     func analyze(url: URL, output: URL, configuration config: GuidanceAnalysisConfiguration,
                  progress: @Sendable (Double, String) async -> Void) async throws -> URL {
@@ -80,6 +81,7 @@ actor GuidanceVideoAnalyzer {
         var last: CMSampleBuffer?, tick = Int(ceil(historyStart * 10))
         var availableAt = historyStart, processedPTS = -1.0, events: [ModelReviewEvent] = [], sampleCount = 0
         var turnTracker = TurnGuidanceTracker()
+        turnTracker.rule = .configured(config.turnNowFromMinimap ?? true)
         var turnSamples: [TurnGuidanceSample] = []
         var linkedTracker = LinkedTurnTracker()
         var linkedSamples: [LinkedTurnSample] = []
@@ -103,15 +105,14 @@ actor GuidanceVideoAnalyzer {
                 processedPTS = pts
             }
             guard let row = history.sample(at: time).last else { return }
-            // Warm the phase tracker with the causal lead-in, without publishing
-            // pre-range samples or changing Category 1's existing initialization.
+            // Warm all trackers on the same causal lead-in.
             let corner = cornerTracker.update(row: row, session: 1)
             let linked = linkedTracker.update(row: row, session: 1)
+            let turn = turnTracker.update(row: row, session: 1)
             guard time >= config.start else { return }
             let proposal = SlowdownRules.propose(row: row, calibration: nil, carSetup: "", hud: config.hudProfile)
             let decision = SlowdownEvidenceGuard.apply(proposal, row: row, session: 1, calibration: nil,
                                                        carSetup: "", hud: config.hudProfile)
-            let turn = turnTracker.update(row: row, session: 1)
             turnSamples.append(turn)
             cornerSamples.append(corner)
             linkedSamples.append(linked)

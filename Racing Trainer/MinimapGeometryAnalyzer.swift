@@ -123,12 +123,24 @@ nonisolated final class MinimapGeometryAnalyzer {
             return .invalid("The detected route does not connect closely enough to the player.")
         }
 
+        // A route trailing the vehicle can be quite long. Never treat it as
+        // an upcoming corner. Require multiple pixels near and below the
+        // marker, with no forward continuation in its connected component.
         let traversal = traverseSkeleton(
             from: startIndex,
             skeleton: skeleton,
             width: coarse.width,
             height: coarse.height
         )
+
+        if startDistance <= 0.095, Double(startY) > anchorY,
+           traversal.reachableCount >= 8,
+           traversal.reachableIndices.allSatisfy({ Double($0 / coarse.width) > anchorY }),
+           traversal.reachableIndices.contains(where: {
+               Double($0 / coarse.width) - anchorY >= 0.10 * gridMinimumDimension
+           }) {
+            return .invalid("route_behind_player")
+        }
 
         guard traversal.reachableCount >= 8 else {
             return .invalid("The route centerline is too short to analyze.")
@@ -203,10 +215,15 @@ nonisolated final class MinimapGeometryAnalyzer {
             )
         }
 
+        // A short spur can win on continuity despite being unusable. Exclude
+        // it before ranking, but never promote a rear-facing alternative.
+        candidates.removeAll { candidate in
+            candidate.length < minimumUsablePathLength ||
+                candidate.points[0].y - candidate.points[4].y <= 0.015
+        }
         candidates.sort { $0.score > $1.score }
 
-        guard let best = candidates.first,
-              best.length >= minimumUsablePathLength else {
+        guard let best = candidates.first else {
             return .invalid("The ordered forward path is not long enough for turn analysis.")
         }
 

@@ -3,7 +3,7 @@ import Foundation
 /// Causal navigation with separate near-route direction and upcoming bend.
 /// Map coordinates are not meters. An ETA alone never authorizes Turn Now.
 nonisolated struct TurnGuidanceTracker {
-    static let version = "turn-guidance-v5-player-relative-entry"
+    static let version = "turn-guidance-v6-visible-route"
     private var session: Int?
     private var lastTime: Double?
     private var lastCapture: Double?
@@ -24,13 +24,28 @@ nonisolated struct TurnGuidanceTracker {
     private var completedTurn = false
     private var turnExitSince: Double?
     private var stableCue: TurnGuidanceSample?
+    private var wheel = RoadSteeringEstimate()
+    private var urgent = UrgentTurnGate()
+    private var lastBend: (side: String, time: Double)?
 
-    mutating func reset() { self = Self() }
+    /// Why Turn Now did or did not fire on the last update. Measurement only:
+    /// nothing in guidance reads it.
+    private(set) var turnNowGate = TurnNowGate()
+    /// How the minimap and the road view combine into Turn Now.
+    var rule = TurnInRule()
+
+    mutating func reset() { let rule = rule; self = Self(); self.rule = rule }
 
     mutating func update(row: CoachHistoryRow, session: Int) -> TurnGuidanceSample {
         let time = row.time
-        if self.session != session || lastTime.map({ time <= $0 || time - $0 > 0.75 }) == true { reset() }
+        if self.session != session || lastTime.map({ time <= $0 }) == true { reset() }
+        else if let lastTime, time - lastTime > 0.75 {
+            let gate = urgent
+            reset()
+            urgent = gate
+        }
         self.session = session; lastTime = time
+        turnNowGate = TurnNowGate()
         func usable(_ key: String, age: Double, confidence: Float) -> Bool {
             row.observations[key]?.isUsable(at: time, sessionID: session, maximumAge: age, minimumConfidence: confidence) == true
         }
@@ -56,7 +71,9 @@ nonisolated struct TurnGuidanceTracker {
                     && item.capturedAt <= item.completedAt && item.completedAt <= time
                     && time - item.capturedAt <= 0.65 && item.state != .stale
             }) { waitingFor = .freshFrame }
-            else { waitingFor = .route }
+            else if row.observations["geometry"]?.failureReason == "route_behind_player" {
+                waitingFor = .routeBehind
+            } else { waitingFor = .route }
             return sample(time, .unavailable, "unknown", "Fresh route evidence is missing", waitingFor: waitingFor)
         }
         let capture = geometry.capturedAt
@@ -81,7 +98,21 @@ nonisolated struct TurnGuidanceTracker {
         if isNewFrame {
             lastCapture = capture
             if let near {
-                bearings.append((capture, near.currentHeading))
+                // Keep a static junction beyond the marker as Next. Only trust the
+                // visible tangent after tracking this same bend approaching us.
+                let closing = rule.measuresFromVisibleRoute && approachedFromOutside
+                    && approachDirection == selection.direction && track.count >= 3
+                    && (track.first?.distance ?? 0) - (track.last?.distance ?? 0) > 0.04
+                    && abs(near.bearing) < 6 && (near.tangent < 0 ? "left" : "right") == selection.direction
+                // The player icon can hide a gentle arc. Require agreement of
+                // two visible chords, motion, and a smooth change of heading.
+                // A straight approach to a sharp junction must remain straight.
+                let recentOpposite = lastBend.map {
+                    time - $0.time <= 1 && $0.side != (near.tangent < 0 ? "left" : "right")
+                } ?? false
+                let gentle = rule.measuresFromVisibleRoute && moving && !recentOpposite
+                    ? Self.gentleHeading(path, near: near) : nil
+                bearings.append((capture, closing ? near.tangent : gentle ?? near.currentHeading))
                 bearings.removeAll { $0.time < capture - 0.25 }
             } else { bearings.removeAll { $0.time < capture - 0.25 } }
         }
@@ -114,10 +145,12 @@ nonisolated struct TurnGuidanceTracker {
         let distance = selection.distance.map { $0 + (near?.startGap ?? .infinity) }
 
         var roadDirection = "unknown"
+        var roadReading: RoadLineObservation?
         if usable("road", age: 0.65, confidence: 0.65), let observation = row.observations["road"],
            abs(observation.capturedAt - capture) <= 0.25,
            let road = observation.value?.road, road.isFresh(at: time) {
             roadDirection = roadFilter.update(road.currentBendDirection, at: observation.capturedAt)
+            roadReading = road
         } else { roadFilter.reset() }
 
         if matchedNext, let distance, distance.isFinite, isNewFrame {
@@ -146,6 +179,29 @@ nonisolated struct TurnGuidanceTracker {
         let eta = approaching && matchedNext ? distance.map { $0 / rate } : nil
 
         let roadContradictsCurrent = roadDirection != "unknown" && roadDirection != current
+        // How far the tracked bend's onset is from the car. The player marker
+        // hides the first 0.05 to 0.09 of the route, so measured from the
+        // marker's centre this can never reach zero.
+        let gap = near?.startGap ?? .infinity
+        let onset = distance.map { rule.measuresFromVisibleRoute ? $0 - gap : $0 } ?? .infinity
+        let routeConnected = rule.measuresFromVisibleRoute ? gap.isFinite : gap <= rule.reach
+        let roadAllows = rule.roadMustAgree ? roadDirection == current : !roadContradictsCurrent
+        turnNowGate = TurnNowGate(current: current, roadDirection: roadDirection,
+            routeAtCar: moving && ["left", "right"].contains(current) && currentFilter.supportedAt == capture
+                && matchedNext && next == current && approachedFromOutside && approaching
+                && routeConnected && onset <= rule.reach
+                && track.first.map({ capture - $0.time >= 0.7 }) == true,
+            moving: moving, currentSupported: currentFilter.supportedAt == capture,
+            next: matchedNext ? next : "unknown", startGap: near?.startGap, distance: distance,
+            approachedFromOutside: approachedFromOutside, approaching: approaching,
+            trackedFor: track.first.map { capture - $0.time } ?? 0)
+        // Only a confirmed current maneuver owns the wheel. A change in banner
+        // wording does not change its angle, and Next cannot pull it into a turn.
+        if ["left", "right"].contains(current), !roadContradictsCurrent {
+            wheel.update(direction: current, path: path, anchor: anchor, road: roadReading, at: capture)
+        } else if current == "straight" || roadContradictsCurrent {
+            wheel = RoadSteeringEstimate()
+        }
         if current == "straight" { maneuverDirection = nil; maneuver = "bend"; completedTurn = false; turnExitSince = nil }
         if ["left", "right"].contains(current), !roadContradictsCurrent {
             if maneuverDirection != current {
@@ -160,20 +216,22 @@ nonisolated struct TurnGuidanceTracker {
                     }
                 } else { turnExitSince = nil }
             }
-            // Turn Now needs a measured near-route connection AND independent
-            // near-road curvature. Occlusion / a route-only ETA cannot issue it.
+            // Even in visible-route mode a contradictory road bend vetoes the cue.
             if moving, currentFilter.supportedAt == capture, matchedNext, next == current, approachedFromOutside, approaching,
-               let near, near.startGap <= 0.035, let distance, distance <= 0.035,
+               routeConnected, onset <= rule.reach,
                let first = track.first, capture - first.time >= 0.7,
-               roadDirection == current, firedAt == nil,
+               roadAllows, firedAt == nil,
                time - (delivered["turn_now|\(current)"] ?? -.infinity) >= 4 {
                 firedAt = time
                 maneuver = "turn"; completedTurn = false; turnExitSince = nil
-                return sample(time, .turnNow, current, "Near route and visible road agree at the tracked bend", cue: true, current: current, upcoming: upcoming)
+                return sample(time, .turnNow, current, roadDirection == current
+                    ? "Near route and visible road agree at the tracked bend"
+                    : "Near route reaches the tracked bend; the road view does not disagree",
+                    cue: true, current: current, upcoming: upcoming)
             }
             if moving, !completedTurn, currentFilter.supportedAt == capture,
-               let firedAt, time - firedAt <= 0.8, roadDirection == current,
-               matchedNext, let distance, distance <= 0.05 {
+               let firedAt, time - firedAt <= 0.8, roadAllows,
+               matchedNext, onset <= rule.reach + 0.015 {
                 return sample(time, .turnNow, current, "Confirmed turn-in remains at the vehicle", current: current, upcoming: upcoming)
             }
             return sample(time, .following, current, "Stable nearby route tangent indicates the current bend",
@@ -197,6 +255,29 @@ nonisolated struct TurnGuidanceTracker {
 
     private mutating func clearApproach() {
         approachDirection = nil; track = []; approachedFromOutside = false; firedAt = nil; announced = false
+    }
+
+    static func gentleHeading(_ path: [MinimapPoint], near: RouteTurnSelector.NearRoute) -> Double? {
+        guard let first = path.first, abs(near.bearing) < 10, abs(near.tangent) <= 28 else { return nil }
+        func chord(_ distance: Double) -> Double? {
+            var remaining = distance
+            for (a,b) in zip(path, path.dropFirst()) {
+                let length = hypot(b.x-a.x, b.y-a.y)
+                if length >= remaining {
+                    let k = remaining / length
+                    let dx = a.x + k*(b.x-a.x) - first.x
+                    let dy = first.y - a.y - k*(b.y-a.y)
+                    return atan2(dx, dy) * 180 / .pi
+                }
+                remaining -= length
+            }
+            return nil
+        }
+        guard let middle = chord(0.089), let outer = chord(0.124) else { return nil }
+        guard (14...30).contains(abs(middle)), middle * outer > 0,
+              (12...36).contains(abs(outer)), abs(outer - middle) <= 9,
+              abs(middle - near.tangent) <= 9, near.tangent * middle > 0 else { return nil }
+        return middle
     }
 
     private func retainDuringReconfirmation(_ row: CoachHistoryRow, session: Int) -> TurnGuidanceSample? {
@@ -229,13 +310,22 @@ nonisolated struct TurnGuidanceTracker {
             reason: "Retaining still-fresh direction during brief route reconfirmation",
             currentDirection: prior.currentDirection, currentManeuver: prior.currentManeuver,
             upcomingDirection: prior.upcomingDirection, evidenceCapturedAt: prior.evidenceCapturedAt,
-            validUntil: min(expiry, prior.time + 0.25))
+            validUntil: min(expiry, prior.time + 0.25), steeringDegrees: prior.steeringDegrees)
     }
 
     private mutating func sample(_ time: Double, _ stage: TurnGuidanceStage, _ direction: String,
                                  _ reason: String, eta: Double? = nil, cue: Bool = false,
                                  current: String = "unknown", maneuver: String? = nil, upcoming: String? = nil,
                                  waitingFor: TurnGuidanceWaitReason? = nil) -> TurnGuidanceSample {
+        // A confirmed turn stays authoritative for one second. Never hold
+        // its old direction when an opposite urgent command is suppressed.
+        if (stage == .turnNow || (stage == .following && maneuver == "turn")),
+           !urgent.allow(direction, at: time) {
+            stableCue = nil
+            return TurnGuidanceSample(time: time, stage: .unavailable, direction: "unknown",
+                reason: "Confirming a change in turn direction", waitingFor: .confirmation)
+        }
+        if stage == .turnNow || stage == .following { lastBend = (direction, time) }
         let key = "\(stage.rawValue)|\(direction)"
         let freshCue = cue && time - (delivered[key] ?? -.infinity) >= (stage == .headsUp ? 6 : 4)
         if freshCue { delivered[key] = time }
@@ -244,12 +334,63 @@ nonisolated struct TurnGuidanceTracker {
                                   secondsToTurn: eta?.isFinite == true ? eta : nil, isCueStart: freshCue,
                                   currentDirection: current, currentManeuver: maneuver, upcomingDirection: upcoming,
                                   evidenceCapturedAt: evidence, validUntil: stage == .unavailable ? time : evidence.map { $0 + 0.65 },
-                                  waitingFor: waitingFor)
+                                  waitingFor: waitingFor,
+                                  steeringDegrees: [.following, .turnNow].contains(stage) ? wheel.degrees : nil)
         if current != "unknown", stage != .unavailable, currentFilter.supportedAt == lastCapture {
             stableCue = result
         } else if stage == .unavailable { stableCue = nil }
         return result
     }
+}
+
+nonisolated struct UrgentTurnGate {
+    private var last: (direction: String, time: Double)?
+
+    mutating func allow(_ direction: String, at time: Double) -> Bool {
+        guard ["left", "right"].contains(direction), time.isFinite, time >= 0 else { return false }
+        if let last, time < last.time || (last.direction != direction && time - last.time <= 1) {
+            return false
+        }
+        last = (direction, time)
+        return true
+    }
+}
+
+/// How the minimap and the road view combine into Turn Now.
+nonisolated struct TurnInRule: Equatable, Sendable {
+    static let preferenceKey = "guidance.turnNowFromMinimap"
+    static var enabled: Bool { UserDefaults.standard.object(forKey: preferenceKey) as? Bool ?? true }
+    static func configured(_ enabled: Bool) -> Self {
+        Self(measuresFromVisibleRoute: enabled, roadMustAgree: !enabled)
+    }
+    /// How close the tracked bend must be, in map units.
+    var reach = 0.035
+    /// Measure that from where the route comes out from under the player
+    /// marker (true) or from the marker's centre (false, the original rule,
+    /// which the marker's own size makes impossible to meet).
+    var measuresFromVisibleRoute = false
+    /// The road view must show the same bend (true), or merely not show a
+    /// different one (false).
+    var roadMustAgree = true
+}
+
+/// The two halves of the Turn Now rule, for measurement tools.
+nonisolated struct TurnNowGate: Equatable, Sendable {
+    var current = "unknown"
+    /// Confirmed near-road bend from the road view ("unknown" when it cannot tell).
+    var roadDirection = "unknown"
+    /// Every minimap-side condition holds: the tracked bend has reached the car.
+    var routeAtCar = false
+    // The separate minimap-side conditions behind `routeAtCar`.
+    var moving = false
+    var currentSupported = false
+    var next = "unknown"
+    var startGap: Double? = nil
+    var distance: Double? = nil
+    var approachedFromOutside = false
+    var approaching = false
+    var trackedFor = 0.0
+    var roadAgrees: Bool { roadDirection == current }
 }
 
 /// Counts distinct capture times, not redraws. The timing and road filters require
@@ -308,5 +449,66 @@ private nonisolated struct UpcomingBendConfirmation {
             }
         } else { candidate = nil; count = 0 }
         return time - supportedAt <= 0.35 ? accepted?.direction ?? "unknown" : "unknown"
+    }
+}
+
+
+/// Smooth the size of a confirmed bend using near-field geometry only. Map
+/// distances are fractions of the crop. These display gains are illustrative.
+nonisolated struct RoadSteeringEstimate {
+    private(set) var degrees: Double?
+    private var lastTime: Double?
+    private var lastMeasurement: Double?
+    private var side: String?
+
+    mutating func update(direction: String, path: [MinimapPoint], anchor: MinimapPoint?,
+                         road: RoadLineObservation?, at time: Double) {
+        guard time.isFinite, direction == "left" || direction == "right" else { self = Self(); return }
+        if direction != side || lastTime.map({ time < $0 || time - $0 > 0.6 }) == true {
+            self = Self()
+        }
+        guard lastTime != time else { return }
+        let dt = time - (lastTime ?? time)
+        lastTime = time
+        side = direction
+        let sign = direction == "left" ? -1.0 : 1.0
+        // Compare two chords on the visible route. Interpolate by distance so
+        // resampling or jitter in one skeleton pixel cannot move the target far.
+        var magnitude: Double?
+        if let near = RouteTurnSelector.nearRoute(path, anchor: anchor),
+           let first = path.first {
+            var remaining = 0.105
+            var heading = near.tangent
+            for (a, b) in zip(path, path.dropFirst()) {
+                let length = hypot(b.x - a.x, b.y - a.y)
+                guard length > 0 else { continue }
+                if length >= remaining {
+                    let u = remaining / length
+                    let dx = a.x + u * (b.x - a.x) - first.x
+                    let dy = first.y - a.y - u * (b.y - a.y)
+                    heading = atan2(dx, dy) * 180 / .pi
+                    break
+                }
+                remaining -= length
+            }
+            // A distant opposite bend may unwind this recommendation, never reverse it.
+            let demand = sign * (0.4 * near.tangent + 0.6 * heading)
+            magnitude = max(0, min(85, demand) - 3) * 0.65
+        }
+        if let road, road.capturedAt <= time, time - road.capturedAt <= 0.20,
+           road.evidenceConfidence >= 0.65, let k = road.curvature, k.isFinite,
+           road.currentBendDirection == direction, sign * k >= RoadBend.bend {
+            // Blend paired road edges only when they support the same direction.
+            let fromRoad = min(55, (abs(k) - RoadBend.straight) * 3500)
+            magnitude = magnitude.map { 0.75 * $0 + 0.25 * fromRoad } ?? fromRoad
+        }
+        if let magnitude {
+            lastMeasurement = time
+            let target = sign * magnitude
+            let gain = 1 - exp(-dt / 0.12)
+            degrees = degrees.map { $0 + (target - $0) * gain } ?? target
+        } else if time - (lastMeasurement ?? -.infinity) > 0.35 {
+            degrees = 0
+        }
     }
 }

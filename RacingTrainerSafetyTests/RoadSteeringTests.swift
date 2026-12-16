@@ -148,6 +148,41 @@ final class RoadSteeringTests: XCTestCase {
         }
     }
 
+    func testTurnAfterIdleStartsLikeOneDisplayFrame() {
+        func firstStep(after delay: Double) -> Double {
+            let motion = SteeringWheelMotion()
+            _ = motion.advance(toward: 0, at: 0, reduceMotion: false)
+            return motion.advance(toward: 120, at: delay, reduceMotion: false)
+        }
+        let normal = firstStep(after: 1.0 / 60)
+        XCTAssertGreaterThan(normal, 0)
+        XCTAssertLessThan(firstStep(after: 5), 1)
+        XCTAssertEqual(firstStep(after: 5), normal, accuracy: 0.001)
+    }
+
+    func testFullLockReversalEasesInAndOutAtDifferentRefreshRates() {
+        func reverse(fps: Int) -> [Double] {
+            let motion = SteeringWheelMotion()
+            _ = motion.advance(toward: 120, at: 0, reduceMotion: true)
+            return (0...(fps * 3 / 2)).map { frame in
+                motion.advance(toward: -120, at: Double(frame) / Double(fps), reduceMotion: false)
+            }
+        }
+        let angles = reverse(fps: 60)
+        let steps = zip(angles, angles.dropFirst()).map { $1 - $0 }
+        XCTAssertLessThan(abs(steps[0]), 0.5)
+        XCTAssertTrue(zip(steps, steps.dropFirst()).allSatisfy { abs($1 - $0) < 1.3 })
+        XCTAssertTrue(steps.allSatisfy { $0 <= 0 && $0 >= -SteeringWheelMotion.maximumSpeed / 60 - 0.001 })
+        XCTAssertEqual(angles[60], -120, accuracy: 5)
+        XCTAssertEqual(angles.last!, -120, accuracy: 0.1)
+        for fps in [30, 120] {
+            let other = reverse(fps: fps)
+            for tick in 0...45 {
+                XCTAssertEqual(angles[tick * 2], other[tick * fps / 30], accuracy: 0.001)
+            }
+        }
+    }
+
     func testWheelEasesToTargetWithoutSnappingOrOvershootingMuch() {
         let motion = SteeringWheelMotion()
         _ = motion.advance(toward: 0, at: 0, reduceMotion: false)

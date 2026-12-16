@@ -11,12 +11,12 @@ nonisolated final class ModularVideoModules {
     private var previousSession: Int?
     private var lastFingerprint: UInt64?
     private var unchangedSince: Double?
-    private var previousSpeed: (Double, Double)?
+    private var speedFilter = SpeedReadingFilter()
     // Measured on uncropped Video 2. Kept separate from the legacy live HUD profile.
     private let speedCrop: CGRect?
     private let profileID: String
     private let camera: RoadCameraMode
-    private let roadDetector = RoadLineDetector()
+    private var roadTracker = RoadLineTracker()
 
     init(profileID: String, camera: RoadCameraMode = .chase) {
         self.profileID = profileID
@@ -26,8 +26,8 @@ nonisolated final class ModularVideoModules {
     }
 
     func reset() {
-        detector = MinimapRouteDetector(); previousPath = []; previousTime = nil
-        previousSession = nil; lastFingerprint = nil; unchangedSince = nil; previousSpeed = nil
+        roadTracker.reset(); detector = MinimapRouteDetector(); previousPath = []; previousTime = nil
+        previousSession = nil; lastFingerprint = nil; unchangedSince = nil; speedFilter = SpeedReadingFilter()
     }
 
     func analyze(pixelBuffer: CVPixelBuffer, capturedAt: Double, startedAt: Double,
@@ -50,11 +50,9 @@ nonisolated final class ModularVideoModules {
             region: speedCrop ?? MotorfestHUDLayout.speedOCR.normalizedRect, rejectEdgePixels: true)
         var speedReason: String? = speed.speed == nil ? "digits_missing_or_clipped" : nil
         if speedCrop == nil { speedReason = "hud_profile_unconfirmed" }
-        if let value = speed.speed, let previous = previousSpeed, capturedAt > previous.1,
-           abs(Double(value) - previous.0) / (capturedAt - previous.1) > 100 {
+        if !speedFilter.accept(speed.speed, at: capturedAt), speedReason == nil {
             speedReason = "implausible_speed_change"
         }
-        if let value = speed.speed { previousSpeed = (Double(value), capturedAt) } else { previousSpeed = nil }
         let speedOutput = observation("speed-ocr", value: speed.speed.map { CoachModuleValue(number: Double($0)) },
                                       state: speedReason == nil ? .fresh : (speed.speed == nil ? .missing : .uncertain),
                                       confidence: speed.confidence, units: confirmedSpeedUnit,
@@ -103,10 +101,10 @@ nonisolated final class ModularVideoModules {
             evidence: ["cameraStatus": "unverified", "scope": "layout_hud_and_duplicate_frame_checks_only",
                        "fingerprintRegion": "central_gameplay_excluding_upper_left_wheel_inset",
                        "fingerprint": String(fingerprint)])
-        let road = roadDetector.analyze(pixelBuffer, at: capturedAt, camera: camera)
+        let road = roadTracker.update(pixelBuffer, at: capturedAt, camera: camera).observation
         let roadOutput = observation("white-road-lines", value: CoachModuleValue(direction: road.roadDirection,
-            flag: road.hasCorridor, road: road), state: road.hasCorridor ? .fresh : .uncertain,
-            confidence: Float(road.confidence), units: "normalized_frame", reason: road.hasCorridor ? nil : road.reason,
+            flag: road.hasCorridor, road: road), state: road.hasBendEvidence ? .fresh : .uncertain,
+            confidence: Float(road.evidenceConfidence), units: "normalized_frame", reason: road.hasCorridor ? nil : road.reason,
             evidence: ["reason": road.reason, "camera": camera.rawValue, "scope": "visible_white_line_bounds_not_optimal_path"])
         return ["speed": speedOutput, "minimap": mapOutput, "geometry": geometryOutput, "validity": validityOutput, "road": roadOutput]
     }

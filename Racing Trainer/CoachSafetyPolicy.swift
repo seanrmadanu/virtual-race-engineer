@@ -1,5 +1,35 @@
 import Foundation
 
+/// Display retention never refreshes a coaching observation. An implausible
+/// jump must be confirmed by another frame, and cannot poison the baseline.
+nonisolated struct SpeedReadingFilter {
+    private var accepted: (value: Int, time: Double)?
+    private var candidate: (value: Int, time: Double)?
+
+    func display(at time: Double) -> Int? {
+        guard let accepted, time >= accepted.time, time - accepted.time <= 0.30 else { return nil }
+        return accepted.value
+    }
+
+    mutating func accept(_ number: Int?, at time: Double) -> Bool {
+        guard time.isFinite, time >= 0, time > (accepted?.time ?? -.infinity),
+              time > (candidate?.time ?? -.infinity) else { return false }
+        guard let number, (0...500).contains(number) else { candidate = nil; return false }
+        func matches(_ point: (value: Int, time: Double)) -> Bool {
+            Double(abs(number - point.value)) <= max(5, 100 * (time - point.time))
+        }
+        if let last = accepted, time - last.time <= CoachSafetyPolicy.maximumSpeedAge, !matches(last) {
+            guard let prior = candidate, time - prior.time <= 0.25, matches(prior) else {
+                candidate = (number,time)
+                return false
+            }
+        }
+        candidate = nil
+        accepted = (number,time)
+        return true
+    }
+}
+
 nonisolated enum PerceptionState: String, Codable, CaseIterable, Sendable {
     case fresh, stale, uncertain, missing
 }

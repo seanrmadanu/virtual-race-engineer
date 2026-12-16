@@ -35,7 +35,7 @@ struct ModelReviewView: View {
         .frame(minWidth: 1060, minHeight: 720)
         .background(Color(nsColor: .windowBackgroundColor))
         .navigationTitle("Model Review")
-        .navigationSubtitle(store.bundle?.source.filename ?? "chatgpt")
+        .navigationSubtitle(store.bundle?.source.filename ?? "Racing Trainer")
         .toolbar {
             Button("Analyze Video…", systemImage: "video.badge.waveform", action: store.chooseAnalysisVideo).disabled(store.isBusy)
             Button("Open Test…", systemImage: "folder", action: store.openTest).disabled(store.isBusy)

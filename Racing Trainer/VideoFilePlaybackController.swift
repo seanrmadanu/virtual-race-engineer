@@ -549,9 +549,7 @@ final class VideoFilePlaybackController:
             pixelBuffer
         )
 
-        frameAnalyzer.receive(
-            pixelBuffer
-        )
+        frameAnalyzer.receive(pixelBuffer, pts: displayTime.isValid ? displayTime.seconds : itemTime.seconds)
 
         minimapDatasetRecorder.receive(
             pixelBuffer,

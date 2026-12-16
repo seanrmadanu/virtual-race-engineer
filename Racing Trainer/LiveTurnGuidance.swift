@@ -7,7 +7,12 @@ nonisolated struct LiveTurnGuidanceSnapshot: Sendable {
     let sourceSessionID: Int
 
     func isFresh(at time: Double) -> Bool {
-        time.isFinite && time >= cue.time && time >= sourceFrameUptime && time <= expiresAt
+        guard time.isFinite, sourceFrameUptime.isFinite, expiresAt.isFinite,
+              sourceFrameUptime >= 0, sourceFrameUptime <= cue.time,
+              time >= cue.time, time <= expiresAt, time <= (cue.validUntil ?? expiresAt),
+              time - (cue.evidenceCapturedAt ?? sourceFrameUptime) <= CoachSafetyPolicy.maximumRouteAge,
+              time - sourceFrameUptime <= CoachSafetyPolicy.maximumRouteAge else { return false }
+        return (try? cue.validate()) != nil
     }
 
     /// A recent failure may explain the empty HUD without reviving a direction
@@ -15,6 +20,7 @@ nonisolated struct LiveTurnGuidanceSnapshot: Sendable {
     func waitingMessage(at time: Double) -> String? {
         guard cue.stage == .unavailable, time.isFinite, time >= cue.time,
               time - cue.time <= CoachSafetyPolicy.maximumRouteAge else { return nil }
+        guard cue.waitingFor != .routeBehind else { return nil }
         return cue.waitingFor?.message
     }
 
@@ -35,8 +41,57 @@ nonisolated struct LiveTurnGuidanceSnapshot: Sendable {
 /// detector is run. One instance belongs to the serial minimap analysis queue.
 nonisolated struct LiveTurnGuidancePipeline {
     private var tracker = TurnGuidanceTracker()
+    private var rearRoute: (session: Int, first: Double, last: Double, frames: Int)?
 
-    mutating func reset() { tracker.reset() }
+    // A wrong turn is distinct from a missing waypoint or one noisy map read.
+    private mutating func confirmsRearRoute(_ coach: MinimapCoachSnapshot, session: Int,
+                                            speed: MinimapSpeedSample?, now: Double) -> Bool {
+        let capture = coach.sourceFrameUptime
+        let scores = [coach.confidence.minimap, coach.confidence.playerAnchor, coach.confidence.routeMask]
+        guard capture.isFinite, capture >= 0,
+              now >= capture, now - capture <= CoachSafetyPolicy.maximumRouteAge,
+              scores.allSatisfy({ (0.52...1).contains($0) }) else {
+            rearRoute = nil
+            return false
+        }
+        if let speed, speed.sourceSessionID == session, speed.confidence >= 0.30,
+           speed.sourceFrameUptime <= speed.completionUptime, speed.completionUptime <= now,
+           now - speed.sourceFrameUptime <= CoachSafetyPolicy.maximumSpeedAge, speed.value <= 3 {
+            rearRoute = nil
+            return false
+        }
+        // A short or broken centerline may bridge a brief dropout. It cannot
+        // start a warning or refresh the last confirmed rear-only frame.
+        if coach.reason != "route_behind_player" {
+            guard let prior = rearRoute, prior.session == session,
+                  prior.frames >= 3, prior.last - prior.first >= 0.5,
+                  capture >= prior.last, now - prior.last <= 0.25 else {
+                rearRoute = nil
+                return false
+            }
+            return true
+        }
+        guard var prior = rearRoute, prior.session == session,
+              capture >= prior.last, capture - prior.last <= 0.35 else {
+            rearRoute = (session, capture, capture, 1)
+            return false
+        }
+        if capture > prior.last {
+            prior.frames += 1
+            prior.last = capture
+            rearRoute = prior
+        }
+        return prior.frames >= 3 && capture - prior.first >= 0.5
+    }
+
+    static func rule(turnNowFromMinimap: Bool) -> TurnInRule { .configured(turnNowFromMinimap) }
+    var rule: TurnInRule {
+        get { tracker.rule }
+        set {
+            if newValue != tracker.rule { reset(); tracker.rule = newValue }
+        }
+    }
+    mutating func reset() { tracker.reset(); rearRoute = nil }
 
     mutating func process(coach: MinimapCoachSnapshot, minimapVisible: Bool, minimapConfidence: Float,
                           speed: MinimapSpeedSample?, speedUnit: String?, session: Int,
@@ -47,7 +102,7 @@ nonisolated struct LiveTurnGuidancePipeline {
                          fresh: Bool, units: String? = nil) -> CoachModuleObservation {
             CoachModuleObservation(value: value, state: fresh ? .fresh : .uncertain, confidence: confidence,
                 capturedAt: capture, completedAt: time, sourceSessionID: session, implementation: name,
-                version: "live-turn-guidance-v5", failureReason: fresh ? nil : coach.reason, units: units)
+                version: "live-turn-guidance-v6", failureReason: fresh ? nil : coach.reason, units: units)
         }
         // The legacy engine's temporal score describes a different, farther
         // turn. Confirm current/Next once, in the shared tracker, while retaining
@@ -78,12 +133,27 @@ nonisolated struct LiveTurnGuidancePipeline {
         }
         if let road {
             observations["road"] = CoachModuleObservation(value: CoachModuleValue(direction: road.roadDirection,
-                flag: road.hasCorridor, road: road), state: road.hasCorridor ? .fresh : .uncertain,
-                confidence: Float(road.confidence), capturedAt: road.capturedAt,
+                flag: road.hasCorridor, road: road), state: road.hasBendEvidence ? .fresh : .uncertain,
+                confidence: Float(road.evidenceConfidence), capturedAt: road.capturedAt,
                 completedAt: road.availableAt ?? time, sourceSessionID: session,
                 implementation: "live-road", version: "1", failureReason: nil, units: "normalized_frame")
         }
-        let cue = tracker.update(row: CoachHistoryRow(time: time, observations: observations, ages: [:]), session: session)
+        var cue = tracker.update(row: CoachHistoryRow(time: time, observations: observations, ages: [:]), session: session)
+        let uncertainPath = cue.waitingFor == .route && coach.state == .routeUncertain
+            && coach.orderedPath.isEmpty && coach.confidence.routeMask >= 0.52
+        if (cue.waitingFor == .routeBehind || uncertainPath), minimapVisible,
+           (0.52...1).contains(minimapConfidence) {
+            if confirmsRearRoute(coach, session: session, speed: speed, now: time), let rearRoute {
+                cue.waitingFor = .routeBehind
+                cue.evidenceCapturedAt = rearRoute.last
+                cue.validUntil = rearRoute.last + (uncertainPath ? 0.25 : CoachSafetyPolicy.maximumRouteAge)
+            } else {
+                cue.waitingFor = .route
+            }
+        } else {
+            rearRoute = nil
+            if cue.waitingFor == .routeBehind { cue.waitingFor = .route }
+        }
         let evidence = cue.evidenceCapturedAt ?? capture
         return LiveTurnGuidanceSnapshot(cue: cue, sourceFrameUptime: evidence,
             expiresAt: min(evidence + CoachSafetyPolicy.maximumRouteAge, cue.validUntil ?? .infinity), sourceSessionID: session)
@@ -95,7 +165,7 @@ nonisolated extension MinimapCoachSnapshot {
     /// actions with Category 1 navigation. No uncalibrated pedal command escapes.
     func applying(_ guidance: LiveTurnGuidanceSnapshot, at time: Double) -> Self {
         let steering = guidance.steering(at: time)
-        let timing: TurnTiming
+        var timing: TurnTiming
         switch guidance.cue.stage {
         case .turnNow: timing = .now
         case .headsUp: timing = .soon
@@ -103,6 +173,7 @@ nonisolated extension MinimapCoachSnapshot {
         case .straight, .following: timing = .none
         case .unavailable: timing = .unknown
         }
+        if steering == .unavailable { timing = .unknown }
         let selected = RouteTurnSelector.select(orderedPath)
         return Self(state: state, confidence: confidence,
             direction: RouteTurnDirection(rawValue: selected.direction) ?? .unknown,
@@ -115,5 +186,32 @@ nonisolated extension MinimapCoachSnapshot {
             reason: guidance.cue.stage == .unavailable ? "\(guidance.cue.reason) · \(reason)" : guidance.cue.reason,
             guidanceExpiresAt: min(guidanceExpiresAt ?? .infinity, guidance.expiresAt),
             playerAnchor: playerAnchor)
+    }
+}
+
+/// Deduplicate a continuous side, allowing one escalation from bend to turn.
+/// A brief dropout stops audio without rearming the same event.
+nonisolated struct SpokenTurnGate {
+    private var session: Int?
+    private var side: String?
+    private var priority = 0
+    private var lastActive = -Double.infinity
+
+    mutating func update(_ snapshot: LiveTurnGuidanceSnapshot, at now: Double,
+                         includeBends: Bool) -> (active: Bool, phrase: String?) {
+        if session != snapshot.sourceSessionID || now < lastActive || now - lastActive > 0.65 {
+            self = Self()
+            session = snapshot.sourceSessionID
+        }
+        let cue = snapshot.cue
+        guard snapshot.isFresh(at: now), [.turnNow, .following].contains(cue.stage),
+              ["left","right"].contains(cue.direction) else { return (false,nil) }
+        if side != cue.direction { side = cue.direction; priority = 0 }
+        lastActive = now
+        let level = cue.stage == .turnNow || cue.currentManeuver == "turn" ? 2 : 1
+        guard level == 2 || includeBends else { return (false,nil) }
+        guard level > priority else { return (level == priority,nil) }
+        priority = level
+        return (true, cue.title)
     }
 }

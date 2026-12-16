@@ -4,6 +4,17 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 
+/// Source time stays in the analysis clock, independent of movie position.
+nonisolated struct FrameEnvelope {
+    enum Source: String { case capture, playback, replay }
+    let frameID: UInt64
+    let source: Source
+    let sourcePTS: Double?
+    let pixels: CVPixelBuffer
+    let capturedAt: TimeInterval
+    let sourceSessionID: Int
+}
+
 private struct MinimapAnalyzerSnapshot {
     let analyzedFrameCount:
         Int
@@ -152,10 +163,19 @@ final class FrameAnalyzer:
     @Published private var minimapSnapshot =
         MinimapAnalyzerSnapshot.empty
 
+    /// Lane lines with paint support in their own frame (smoothed). Used by guidance.
     @Published private(set) var roadLines = RoadLineObservation.empty
+    /// Lane lines for drawing: also holds a line briefly through a dropout.
+    @Published private(set) var roadDisplay = RoadLineObservation.empty
     @Published private(set) var turnGuidance = LiveTurnGuidanceSnapshot.empty
     private var liveTurnPipeline = LiveTurnGuidancePipeline()
-    private let roadLineDetector = RoadLineDetector()
+    /// Touched only on `roadAnalysisQueue`.
+    private var roadTracker = RoadLineTracker()
+    /// Guarded by `stateLock`.
+    private var roadAnalysisInProgress = false
+    /// Guarded by `stateLock`: recent lane observations, oldest first, so guidance
+    /// can use the one from the same (or an earlier) frame as its minimap result.
+    private var recentRoadObservations: [RoadLineObservation] = []
 
     var minimapAnalyzedFrameCount:
         Int {
@@ -358,6 +378,16 @@ final class FrameAnalyzer:
                 .userInitiated
         )
 
+    // Road lines run on every incoming frame (skipping only while the previous
+    // frame is still being processed), independent of the slower minimap work.
+    private let roadAnalysisQueue =
+        DispatchQueue(
+            label:
+                "com.racingtrainer.road-analysis",
+            qos:
+                .userInitiated
+        )
+
     private let minimapRouteDetector =
         MinimapRouteDetector()
 
@@ -425,27 +455,12 @@ final class FrameAnalyzer:
 
     // MARK: - Speed Filter
 
-    private var stableSpeedStorage:
-        Int?
-
-    private var pendingJumpSpeedStorage:
-        Int?
-
-    private var consecutiveSpeedMissesStorage =
-        0
+    private(set) var speedTrace: [(time: Double, value: Int)] = []
+    private var speedFilter = SpeedReadingFilter()
 
     private var detectedSpeedUnitStorage:
         String? =
             MotorfestHUDLayout.speedUnit
-
-    private let maximumSingleFrameSpeedChange =
-        40
-
-    private let matchingJumpTolerance =
-        20
-
-    private let missesBeforeClearingSpeed =
-        3
 
     // MARK: - Init
 
@@ -482,21 +497,30 @@ final class FrameAnalyzer:
             return
         }
 
-        receive(
-            pixelBuffer
-        )
+        receive(envelope(for: pixelBuffer, source: .capture,
+                         pts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds))
     }
 
-    func receive(
-        _ pixelBuffer:
-            CVPixelBuffer
-    ) {
+    func receive(_ pixelBuffer: CVPixelBuffer, pts: Double? = nil) {
+        receive(envelope(for: pixelBuffer, source: .playback, pts: pts))
+    }
 
-        let currentUptime =
-            ProcessInfo
-                .processInfo
-                .systemUptime
+    private var nextFrameID: UInt64 = 0
 
+    func envelope(for pixels: CVPixelBuffer, source: FrameEnvelope.Source, pts: Double?) -> FrameEnvelope {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        nextFrameID &+= 1
+        return FrameEnvelope(frameID: nextFrameID, source: source, sourcePTS: pts?.isFinite == true ? pts : nil,
+                             pixels: pixels, capturedAt: ProcessInfo.processInfo.systemUptime,
+                             sourceSessionID: generation)
+    }
+
+    private var lastEnvelopeTime = -Double.infinity
+
+    func receive(_ frame: FrameEnvelope) {
+        let pixelBuffer = frame.pixels
+        let currentUptime = frame.capturedAt
         let speedMinimumInterval =
             1.0 /
             targetSpeedAnalysisFPS *
@@ -508,6 +532,14 @@ final class FrameAnalyzer:
             schedulerIntervalTolerance
 
         stateLock.lock()
+
+        guard generation == frame.sourceSessionID, currentUptime.isFinite,
+              currentUptime > lastEnvelopeTime, currentUptime <= ProcessInfo.processInfo.systemUptime else {
+            stateLock.unlock()
+            return
+        }
+        lastEnvelopeTime = currentUptime
+        if keepsLatestFrame { latestFrameStorage = pixelBuffer }
 
         capturedFrameCountStorage +=
             1
@@ -569,7 +601,22 @@ final class FrameAnalyzer:
                 currentUptime
         }
 
+        let shouldAnalyzeRoad = !roadAnalysisInProgress
+        if shouldAnalyzeRoad { roadAnalysisInProgress = true }
+
         stateLock.unlock()
+
+        if shouldAnalyzeRoad {
+            roadAnalysisQueue.async {
+                [weak self, pixelBuffer] in
+
+                self?.analyzeRoad(
+                    pixelBuffer: pixelBuffer,
+                    sourceFrameUptime: currentUptime,
+                    generation: currentGeneration
+                )
+            }
+        }
 
         if shouldAnalyzeSpeed {
             speedAnalysisQueue.async {
@@ -604,11 +651,34 @@ final class FrameAnalyzer:
         }
     }
 
+    // MARK: - Setup screen reading
+
+    // The newest frame, kept only while the setup checklist is reading the
+    // screen. It is never guidance evidence.
+    private var keepsLatestFrame = false
+    private var latestFrameStorage: CVPixelBuffer?
+
+    func setKeepsLatestFrame(_ keep: Bool) {
+        stateLock.lock()
+        keepsLatestFrame = keep
+        if !keep { latestFrameStorage = nil }
+        stateLock.unlock()
+    }
+
+    func latestFrame() -> CVPixelBuffer? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return latestFrameStorage
+    }
+
     // MARK: - Reset
 
     func reset() {
         stateLock.lock()
 
+        latestFrameStorage = nil
+
+        lastEnvelopeTime = -.infinity
         generation +=
             1
 
@@ -654,15 +724,10 @@ final class FrameAnalyzer:
         pendingTrackingFrameUptime =
             0
 
-        stableSpeedStorage =
-            nil
+        roadAnalysisInProgress = false
+        recentRoadObservations = []
 
-        pendingJumpSpeedStorage =
-            nil
-
-        consecutiveSpeedMissesStorage =
-            0
-
+        speedFilter = SpeedReadingFilter()
         detectedSpeedUnitStorage = confirmedGuidanceSpeedUnit()?.uppercased()
 
         stateLock.unlock()
@@ -672,6 +737,12 @@ final class FrameAnalyzer:
 
             self?.minimapCoachEngine.reset()
             self?.liveTurnPipeline.reset()
+        }
+
+        roadAnalysisQueue.async {
+            [weak self] in
+
+            self?.roadTracker.reset()
         }
 
         DispatchQueue.main.async {
@@ -701,8 +772,10 @@ final class FrameAnalyzer:
                 .empty
 
             self.roadLines = .empty
+            self.roadDisplay = .empty
             self.turnGuidance = .empty
 
+            self.speedTrace.removeAll()
             self.detectedSpeed = nil
             self.rawDetectedSpeed = nil
             self.detectedSpeedUnit = nil
@@ -785,19 +858,15 @@ final class FrameAnalyzer:
                         &speedCompletionTimes
                 )
 
-            let stabilizedSpeed =
-                updateSpeedFilterLocked(
-                    rawSpeed:
-                        speedOCRResult.speed
-                )
+            let accepted = speedFilter.accept(speedOCRResult.speed, at: sourceFrameUptime)
+            let stabilizedSpeed = speedFilter.display(at: sourceFrameUptime)
 
             let stabilizedUnit =
                 detectedSpeedUnitStorage
 
             // A rejected jump retains the display value, but must not renew
             // the timestamp of that old value as fresh coaching evidence.
-            if let rawSpeed = speedOCRResult.speed,
-               let stabilizedSpeed, rawSpeed == stabilizedSpeed {
+            if accepted, speedOCRResult.confidence >= 0.30, let stabilizedSpeed {
 
                 recentSpeedSamples.append(
                     MinimapSpeedSample(
@@ -864,8 +933,12 @@ final class FrameAnalyzer:
                 self.analysisFPS =
                     measuredFPS
 
-                self.detectedSpeed =
-                    stabilizedSpeed
+                if self.detectedSpeedUnit != stabilizedUnit { self.speedTrace.removeAll() }
+                if accepted, let stabilizedSpeed {
+                    self.speedTrace.removeAll { sourceFrameUptime - $0.time > 6 }
+                    self.speedTrace.append((sourceFrameUptime, stabilizedSpeed))
+                }
+                self.detectedSpeed = stabilizedSpeed
 
                 self.rawDetectedSpeed =
                     speedOCRResult.speed
@@ -885,6 +958,44 @@ final class FrameAnalyzer:
         }
     }
 
+    // MARK: - Road Analysis
+
+    private func analyzeRoad(
+        pixelBuffer: CVPixelBuffer,
+        sourceFrameUptime: TimeInterval,
+        generation currentGeneration: Int
+    ) {
+        autoreleasepool {
+            let camera = RoadCameraMode(rawValue: UserDefaults.standard.string(forKey: "hud.pathRibbonCamera") ?? "chase") ?? .chase
+            let result = roadTracker.update(pixelBuffer, at: sourceFrameUptime, camera: camera)
+            let completed = ProcessInfo.processInfo.systemUptime
+            var observation = result.observation, display = result.display
+            observation.availableAt = completed
+            display.availableAt = completed
+
+            stateLock.lock()
+            let current = currentGeneration == generation
+            if current {
+                roadAnalysisInProgress = false
+                recentRoadObservations.append(observation)
+                if recentRoadObservations.count > 30 { recentRoadObservations.removeFirst(recentRoadObservations.count - 30) }
+            }
+            stateLock.unlock()
+            guard current else { return }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrentGeneration(currentGeneration) else { return }
+                self.roadLines = observation
+                self.roadDisplay = display
+            }
+        }
+    }
+
+    /// Newest lane observation from this frame or an earlier one. Caller holds `stateLock`.
+    private func roadObservationLocked(atOrBefore time: TimeInterval) -> RoadLineObservation? {
+        recentRoadObservations.last { $0.capturedAt <= time }
+    }
+
     // MARK: - Minimap Analysis
 
     private func analyzeMinimap(
@@ -896,12 +1007,6 @@ final class FrameAnalyzer:
             Int
     ) {
         autoreleasepool {
-            let road = roadLineDetector.analyze(pixelBuffer, at: sourceFrameUptime,
-                camera: RoadCameraMode(rawValue: UserDefaults.standard.string(forKey: "hud.pathRibbonCamera") ?? "chase") ?? .chase)
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.isCurrentGeneration(currentGeneration) else { return }
-                self.roadLines = road
-            }
             let startUptime =
                 ProcessInfo
                     .processInfo
@@ -1056,7 +1161,10 @@ final class FrameAnalyzer:
                 1
 
             let currentSpeed = closestSpeedSampleLocked(to: coachResult.sourceFrameUptime)
+            let road = roadObservationLocked(atOrBefore: coachResult.sourceFrameUptime)
             let confirmedUnit = detectedSpeedUnitStorage?.lowercased()
+            liveTurnPipeline.rule = LiveTurnGuidancePipeline.rule(turnNowFromMinimap:
+                TurnInRule.enabled)
             let liveGuidance = liveTurnPipeline.process(coach: coachResult,
                 minimapVisible: result.minimapVisible, minimapConfidence: result.minimapConfidence,
                 speed: currentSpeed, speedUnit: confirmedUnit, session: currentGeneration, completedAt: completionUptime,
@@ -1223,94 +1331,12 @@ final class FrameAnalyzer:
 
     private func recognizeSpeed(in pixelBuffer: CVPixelBuffer) -> SpeedOCRResult {
         let reference = UserDefaults.standard.string(forKey: "guidance.hudProfile") == "reference-video2-v1"
-        let crop = reference ? CGRect(x: 0.075, y: 0.854, width: 0.070, height: 0.073) : MotorfestHUDLayout.speedOCR.normalizedRect
-        return MotorfestSpeedRecognizer.recognize(in: pixelBuffer, region: crop, rejectEdgePixels: true)
+        return MotorfestSpeedRecognizer.liveReading(pixelBuffer, reference: reference)
     }
 
     private func confirmedGuidanceSpeedUnit() -> String? {
         let unit = UserDefaults.standard.string(forKey: "guidance.speedUnit") ?? "km/h"
         return ["km/h", "mph"].contains(unit) ? unit : nil
-    }
-
-    // MARK: - Speed Stabilization
-
-    private func updateSpeedFilterLocked(
-        rawSpeed:
-            Int?
-    ) -> Int? {
-
-        guard let rawSpeed else {
-
-            consecutiveSpeedMissesStorage +=
-                1
-
-            pendingJumpSpeedStorage =
-                nil
-
-            if consecutiveSpeedMissesStorage >=
-                missesBeforeClearingSpeed {
-
-                stableSpeedStorage =
-                    nil
-            }
-
-            return stableSpeedStorage
-        }
-
-        consecutiveSpeedMissesStorage =
-            0
-
-        guard let stableSpeed =
-                stableSpeedStorage else {
-
-            stableSpeedStorage =
-                rawSpeed
-
-            pendingJumpSpeedStorage =
-                nil
-
-            return rawSpeed
-        }
-
-        let difference =
-            abs(
-                rawSpeed -
-                stableSpeed
-            )
-
-        if difference <=
-            maximumSingleFrameSpeedChange {
-
-            stableSpeedStorage =
-                rawSpeed
-
-            pendingJumpSpeedStorage =
-                nil
-
-            return rawSpeed
-        }
-
-        if let pendingJumpSpeed =
-                pendingJumpSpeedStorage,
-           abs(
-                rawSpeed -
-                pendingJumpSpeed
-           ) <=
-            matchingJumpTolerance {
-
-            stableSpeedStorage =
-                rawSpeed
-
-            pendingJumpSpeedStorage =
-                nil
-
-            return rawSpeed
-        }
-
-        pendingJumpSpeedStorage =
-            rawSpeed
-
-        return stableSpeed
     }
 
     // MARK: - Generation

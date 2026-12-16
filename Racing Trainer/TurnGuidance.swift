@@ -5,11 +5,12 @@ nonisolated enum TurnGuidanceStage: String, Codable, CaseIterable, Sendable {
 }
 
 nonisolated enum TurnGuidanceWaitReason: String, Codable, Sendable {
-    case minimap, route, freshFrame, movement, confirmation
+    case minimap, route, routeBehind, freshFrame, movement, confirmation
 
     var message: String {
         switch self {
         case .minimap: return "Waiting for the minimap"
+        case .routeBehind: return "GPS route visible only behind the car"
         case .route: return "Waiting for a clear route ahead"
         case .freshFrame: return "Waiting for a fresh gameplay frame"
         case .movement: return "Vehicle stopped"
@@ -35,6 +36,8 @@ nonisolated struct TurnGuidanceSample: Codable, Equatable, Sendable {
     var evidenceCapturedAt: Double? = nil
     var validUntil: Double? = nil
     var waitingFor: TurnGuidanceWaitReason? = nil
+    /// Signed, illustrative recommendation derived from the near road. No telemetry.
+    var steeringDegrees: Double? = nil
 
     var primaryDirection: String {
         if [.preview, .headsUp].contains(stage), let currentDirection { return currentDirection }
@@ -53,7 +56,7 @@ nonisolated struct TurnGuidanceSample: Codable, Equatable, Sendable {
 
     var title: String {
         switch stage {
-        case .unavailable: return "Guidance unavailable"
+        case .unavailable: return waitingFor == .routeBehind ? "Please follow the route" : "Guidance unavailable"
         case .straight: return "Go straight"
         case .preview, .headsUp:
             guard let currentDirection else { return "\(direction.capitalized) turn ahead" }
@@ -64,6 +67,12 @@ nonisolated struct TurnGuidanceSample: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        if let degrees = steeringDegrees {
+            guard [.turnNow, .following].contains(stage), degrees.isFinite,
+                  degrees == 0 || (degrees < 0) == (direction == "left") else {
+                throw ModelReviewError.invalid("Steering estimate conflicts with turn guidance.")
+            }
+        }
         guard time.isFinite, time >= 0,
               (stage == .unavailable ? direction == "unknown" : stage == .straight ? direction == "straight" : ["left", "right"].contains(direction)),
               secondsToTurn == nil || (secondsToTurn!.isFinite && secondsToTurn! >= 0),
