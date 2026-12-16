@@ -6,6 +6,19 @@ struct VehiclePractice: Codable {
     var assists = ""
     var acceleration = [Double]()
     var deceleration = [Double]()
+    // Optional for profiles saved before turn histories existed.
+    var wideTurns: [String: [Bool]]?
+
+    mutating func finish(_ side: String, wide: Bool) {
+        var history = wideTurns ?? [:]
+        history[side] = Array(((history[side] ?? []) + [wide]).suffix(10))
+        wideTurns = history
+    }
+
+    func earlierEntry(_ side: String) -> Bool {
+        let recent = wideTurns?[side] ?? []
+        return recent.count >= 4 && recent.filter { $0 }.count * 2 >= recent.count
+    }
 
     static func key(_ car: String, _ tune: String) -> String {
         let parts = [car, tune].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -54,6 +67,11 @@ struct VehiclePractice: Codable {
     private var collecting = false
     private var driftSince: Double?
     private var driftSign = 0
+    private var observedWide = false
+    private var observationStart: Double?
+    private var previousTurnFrame: Double?
+    private var edgeStart: Double?
+    private var wasLinked = false
 
     init() {}
 
@@ -125,11 +143,18 @@ struct VehiclePractice: Codable {
         let approach = fresh && (cue.stage == .headsUp || cue.stage == .preview)
         let sign = cue.direction == "left" ? -1.0 : cue.direction == "right" ? 1.0 : 0
         let strength = abs(road.curvature ?? 0)
+        if active, let bend = road.bend, bend != "straight", bend != cue.direction {
+            observationStart = nil
+            previous = nil
+            driftSince = nil
+            return
+        }
         if active {
             if direction != cue.direction || now - lastTurn > 0.7 {
                 direction = cue.direction
                 peak = 0
                 started = now
+                observationStart = nil
             }
             peak = max(peak, strength)
             lastTurn = now
@@ -137,10 +162,40 @@ struct VehiclePractice: Codable {
         let exiting = (fresh && cue.stage == .straight && now - lastTurn < 1.3)
             || (active && now - started > 0.45 && peak > 0.005 && strength < peak * 0.55 && road.curvature != nil)
         let linked = active && cue.upcomingDirection == (sign < 0 ? "right" : "left")
+        let chicane = linked && RouteTurnSelector.visibleBends(map.orderedPath, minimumChange: 16)?.first(where: {
+            $0.distance >= 0.08 && $0.distance <= 0.22 && $0.change * sign < 0
+        }) != nil
+        // Learn once per completed, well-observed, isolated corner. A single
+        // lane jump, a chicane or loss of the route cannot count as an error.
+        if !observe || id.isEmpty || !fresh || now - lastTurn > 0.4 || (!active && cue.stage != .straight) {
+            observationStart = nil
+        } else if active {
+            let frame = road.capturedAt
+            if observationStart == nil
+                || frame - (previousTurnFrame ?? frame) > 0.3 {
+                observationStart = frame
+                observedWide = false
+                edgeStart = nil
+                wasLinked = false
+            }
+            previousTurnFrame = frame
+            wasLinked = wasLinked || linked
+            if road.bend == direction && offset * sign < -0.62 && abs(offset) < 1 {
+                if edgeStart == nil { edgeStart = frame }
+                if frame - (edgeStart ?? frame) >= 0.35 { observedWide = true }
+            } else { edgeStart = nil }
+        } else if cue.stage == .straight, let first = observationStart {
+            if !wasLinked, let last = previousTurnFrame, last - first > 0.8, now - last <= 0.4 {
+                var saved = VehiclePractice.load(id) ?? VehiclePractice()
+                saved.finish(direction, wide: observedWide)
+                saved.save(id)
+                profile = saved
+            }
+            observationStart = nil
+        }
         let apex = active && !exiting && now - started > 0.45 && strength >= 0.005
         let forecast = road.curvature.flatMap { PracticeForecast.shared?.forecast(mps: mps, curvature: $0) }
 
-        if active, let bend = road.bend, bend != "straight", bend != cue.direction { return }
         if goal != "Pace" {
             let count = road.left.count
             for (i, pair) in zip(road.left, road.right).enumerated() {
@@ -177,7 +232,8 @@ struct VehiclePractice: Codable {
                 } else { hint = offset > 0 ? "Right edge · Recenter" : "Left edge · Recenter" }
                 return
             }
-            if linked { hint = "Set up for the next \(cue.upcomingDirection ?? "bend")" }
+            if chicane { hint = "Chicane · Prepare to switch sides" }
+            else if linked { hint = "Set up for the next \(cue.upcomingDirection ?? "bend")" }
             else if exiting { hint = "Exit · Unwind steering" }
             else if apex { hint = "Apex · Hold a smooth arc" }
             else if active { hint = "Entry · Turn smoothly" }
@@ -198,9 +254,14 @@ struct VehiclePractice: Codable {
             default: return
             }
             let eta = etaAtCue - max(0, now - cue.time)
-            let lead = min(4.5, max(1.2, mps * reduction / braking + 0.45))
+            let personalLead = profile.earlierEntry(cue.direction) ? 0.35 : 0.0
+            let lead = min(4.5, max(1.2, mps * reduction / braking + 0.45) + personalLead)
             if eta > 0 && eta <= lead && rate > -1 {
-                hint = eta < lead * 0.65 || (forecast?.slowing ?? 0) > 0.55 ? "Brake gently before entry" : "Ease off before entry"
+                if eta < lead * 0.65 || (forecast?.slowing ?? 0) > 0.55 {
+                    hint = "Brake gently before entry"
+                } else {
+                    hint = personalLead > 0 ? "Ease off earlier · Leave room at exit" : "Ease off before entry"
+                }
             }
         } else if exiting, cue.stage == .straight, map.severity == .straight, cue.upcomingDirection != "left", cue.upcomingDirection != "right",
                   road.bend == "straight", let rate, rate < build * 0.5,

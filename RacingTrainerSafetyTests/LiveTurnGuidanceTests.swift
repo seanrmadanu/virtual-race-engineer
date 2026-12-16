@@ -43,6 +43,10 @@ final class LiveTurnGuidanceTests: XCTestCase {
         XCTAssertEqual(banner.steering(at: 10.6), .unavailable)
         var voice = SpokenTurnGate()
         XCTAssertFalse(voice.update(banner, at: 10.6, includeBends: true).active)
+        XCTAssertEqual(voice.update(banner, at: 10.6, includeBends: true, includeRouteWarnings: true).phrase,
+                       "Please follow the route")
+        XCTAssertNil(voice.update(banner, at: 10.7, includeBends: true, includeRouteWarnings: true).phrase)
+        XCTAssertFalse(voice.update(banner, at: 11.2, includeBends: true, includeRouteWarnings: true).active)
         XCTAssertNotEqual(frame(10.6, rear: false).cue.waitingFor, .routeBehind)
         XCTAssertNotEqual(frame(10.7).cue.waitingFor, .routeBehind)
     }

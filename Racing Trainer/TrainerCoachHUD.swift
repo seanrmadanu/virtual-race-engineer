@@ -340,6 +340,7 @@ struct TrainerCoachHUD: View {
     }
     @AppStorage("coach.voiceMuted") private var voiceMuted = true
     @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
+    @AppStorage("coach.routeWarnings") private var routeWarnings = false
     @AppStorage("coach.voiceBends") private var voiceBends = true
 
     @AppStorage(WheelPlacement.centerXKey) private var wheelCenterX = WheelPlacement.defaultCenterX
@@ -386,7 +387,7 @@ struct TrainerCoachHUD: View {
                                     goal: goal, now: ProcessInfo.processInfo.systemUptime)
                 } else if practice.session >= 0 { practice = PracticeState() }
                 let enabled = !voiceMuted && !isPaused && showsNavigationCard && voiceVolume > 0
-                voice.tick(analyzer.turnGuidance, volume: enabled ? voiceVolume : 0, bends: voiceBends)
+                voice.tick(analyzer.turnGuidance, volume: enabled ? voiceVolume : 0, bends: voiceBends, routeWarnings: routeWarnings)
             }
             .onChange(of: voiceMuted || isPaused || !showsNavigationCard || voiceVolume <= 0) { _, disabled in
                 if disabled { voice.stop() }
@@ -710,10 +711,10 @@ private struct SessionPanelView: View {
         expiration = nil
         if synth.isSpeaking || synth.isPaused { synth.stopSpeaking(at: .immediate) }
     }
-    func tick(_ snapshot: LiveTurnGuidanceSnapshot, volume: Double, bends: Bool) {
+    func tick(_ snapshot: LiveTurnGuidanceSnapshot, volume: Double, bends: Bool, routeWarnings: Bool) {
         if session != snapshot.sourceSessionID { stop(); session = snapshot.sourceSessionID }
         guard volume > 0 else { stop(); return }
-        let result = gate.update(snapshot, at: ProcessInfo.processInfo.systemUptime, includeBends: bends)
+        let result = gate.update(snapshot, at: ProcessInfo.processInfo.systemUptime, includeBends: bends, includeRouteWarnings: routeWarnings)
         guard result.active else { stop(); return }
         if result.phrase != nil { stop() }
         guard result.phrase != nil || expiration != nil else { return }

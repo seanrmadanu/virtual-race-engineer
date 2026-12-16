@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct TrainerSidebar: View {
     @AppStorage("coach.voiceMuted") private var voiceMuted = true
     @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
+    @AppStorage("coach.routeWarnings") private var routeWarnings = false
     @AppStorage("coach.voiceBends") private var voiceBends = true
     @AppStorage("practice.tune") private var tune = "Stock"
     @AppStorage("practice.observe") private var observe = false
@@ -101,6 +102,8 @@ struct TrainerSidebar: View {
             Divider()
             AudioChannelRow(title: "Coach Voice", statusText: voiceMuted ? "Muted" : "Local turn guidance",
                             volume: $voiceVolume, isMuted: $voiceMuted, controlsEnabled: true)
+            Toggle("Speak off-route warnings", isOn: $routeWarnings)
+                .disabled(voiceMuted)
             Toggle("Include gentle bends", isOn: $voiceBends)
                 .disabled(voiceMuted)
             Divider()

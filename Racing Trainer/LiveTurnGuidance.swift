@@ -196,14 +196,23 @@ nonisolated struct SpokenTurnGate {
     private var side: String?
     private var priority = 0
     private var lastActive = -Double.infinity
+    private var warnedAt = -Double.infinity
 
     mutating func update(_ snapshot: LiveTurnGuidanceSnapshot, at now: Double,
-                         includeBends: Bool) -> (active: Bool, phrase: String?) {
+                         includeBends: Bool, includeRouteWarnings: Bool = false) -> (active: Bool, phrase: String?) {
         if session != snapshot.sourceSessionID || now < lastActive || now - lastActive > 0.65 {
             self = Self()
             session = snapshot.sourceSessionID
         }
         let cue = snapshot.cue
+        if includeRouteWarnings, snapshot.isFresh(at: now), cue.waitingFor == .routeBehind {
+            let announce = now - warnedAt >= 8
+            if announce { warnedAt = now }
+            side = nil
+            priority = 0
+            lastActive = now
+            return (true, announce ? "Please follow the route" : nil)
+        }
         guard snapshot.isFresh(at: now), [.turnNow, .following].contains(cue.stage),
               ["left","right"].contains(cue.direction) else { return (false,nil) }
         if side != cue.direction { side = cue.direction; priority = 0 }
