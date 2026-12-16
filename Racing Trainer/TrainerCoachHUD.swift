@@ -322,7 +322,20 @@ struct TrainerCoachHUD: View {
     var isPaused = false
 
     @State private var sessionStart = Date()
+    @State private var practice = PracticeState()
+    @AppStorage("practice.goal") private var goal = "Off"
+    @AppStorage("practice.observe") private var observe = false
+    @AppStorage("practice.tune") private var tune = "Stock"
+    @AppStorage("setup.carName") private var car = ""
+    @AppStorage("setup.steeringRange") private var wheelRange = ""
     @State private var voice = TurnSpeaker()
+
+    private func scaledDegrees(_ target: Double?) -> Double? {
+        guard let target, let lock = Int(wheelRange), SetupChecklist.isValidSteeringAngle(lock) else { return target }
+        let half = Double(lock) * 0.5
+        let limit = min(180.0, half)
+        return max(-limit, min(limit, target * Double(lock) / 540.0))
+    }
     @AppStorage("coach.voiceMuted") private var voiceMuted = true
     @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
     @AppStorage("coach.voiceBends") private var voiceBends = true
@@ -363,6 +376,10 @@ struct TrainerCoachHUD: View {
                 now: context.date
             )
             .onChange(of: context.date, initial: true) { _, _ in
+                if !isPaused && (goal != "Off" || observe) {
+                    practice.update(analyzer, car: car, tune: tune, observe: observe,
+                                    goal: goal, now: ProcessInfo.processInfo.systemUptime)
+                } else if practice.session >= 0 { practice = PracticeState() }
                 let enabled = !voiceMuted && !isPaused && showsNavigationCard && voiceVolume > 0
                 voice.tick(analyzer.turnGuidance, volume: enabled ? voiceVolume : 0, bends: voiceBends)
             }
@@ -399,8 +416,8 @@ struct TrainerCoachHUD: View {
 
             if showsSteeringWheel || editor.isAdjustingWheel {
                 SteeringWheelTargetView(
-                    targetDegrees: SteeringWheelTarget.degrees(
-                        turn: liveTurn, at: guidanceTime),
+                    targetDegrees: scaledDegrees(SteeringWheelTarget.degrees(
+                        turn: liveTurn, at: guidanceTime)),
                     sourceSessionID: liveTurn.sourceSessionID,
                     accent: turnIsFresh && liveTurn.cue.stage != .unavailable ? HUDPalette.amber : HUDPalette.inactive,
                     diameter: wheelDiameter,
@@ -424,7 +441,36 @@ struct TrainerCoachHUD: View {
                 .allowsHitTesting(false)
             }
 
+            let mayCoach = !isPaused && practice.session == liveTurn.sourceSessionID
+                && liveTurn.cue.waitingFor != .routeBehind && analyzer.roadLines.isFresh(at: currentUptime)
+                && (turnIsFresh || practice.hint == "Lane center only · GPS unavailable")
+            if mayCoach && showsPathHighlight && goal != "Off" && !practice.line.isEmpty {
+                Path { path in
+                    for (index, point) in practice.line.enumerated() {
+                        let p = CGPoint(x: videoRect.minX + videoRect.width * point.x,
+                                        y: videoRect.minY + videoRect.height * point.y)
+                        if index == 0 { path.move(to: p) } else { path.addLine(to: p) }
+                    }
+                }
+                .stroke(Color.mint, style: StrokeStyle(lineWidth: 5 * scale, lineCap: .round, dash: [12, 8]))
+                .mask { Rectangle().frame(width: videoRect.width, height: videoRect.height)
+                        .position(x: videoRect.midX, y: videoRect.midY) }
+                .allowsHitTesting(false)
+            }
+
             if showsNavigationCard {
+                VStack(spacing: 5) {
+                    if mayCoach && goal != "Off", let hint = practice.hint { Text(hint).font(.headline) }
+                    if observe && !practice.status.isEmpty { Text(practice.status).font(.caption.monospacedDigit()) }
+                }
+                .foregroundStyle(.white)
+                .background { if (mayCoach && practice.hint != nil) || !practice.status.isEmpty {
+                    RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.82)).padding(-7)
+                } }
+                .scaleEffect(scale, anchor: .top)
+                .padding(.top, Self.bannerBottom(for: containerSize) + 14)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .allowsHitTesting(false)
                 NavigationCardView(turnCue: turnIsFresh ? liveTurn.cue : nil,
                     waitingDetail: liveTurn.waitingMessage(at: guidanceTime), isPaused: isPaused)
                     .fixedSize()

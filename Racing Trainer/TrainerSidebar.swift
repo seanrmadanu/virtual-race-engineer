@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Practice controls do not subscribe to the analyzer's high-frequency updates.
 /// Expensive diagnostics are constructed only when their separate sheet opens.
@@ -11,6 +12,31 @@ struct TrainerSidebar: View {
     @AppStorage("practice.goal") private var goal = "Off"
     @AppStorage("setup.carName") private var car = ""
     @State private var draft = ""
+    @State private var modelMessage = ""
+    #if !WHEEL_CHECKS
+    private func installModel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.begin { result in
+            guard result == .OK, let url = panel.url else { return }
+            do {
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                guard let data = try file.read(upToCount: 262145), data.count <= 262144,
+                      PracticeForecast.decode(data) != nil else {
+                    modelMessage = "Choose a compatible PracticeModel.json."
+                    return
+                }
+                let root = try FileManager.default.url(for: .applicationSupportDirectory,
+                    in: .userDomainMask, appropriateFor: nil, create: true)
+                let folder = root.appendingPathComponent("Racing Trainer", isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try data.write(to: folder.appendingPathComponent("PracticeModel.json"), options: .atomic)
+                modelMessage = "Model installed. Restart Racing Trainer to use it."
+            } catch { modelMessage = error.localizedDescription }
+        }
+    }
+    #endif
     @Binding var gameVolume: Double
     @Binding var gameMuted: Bool
     let gameAudioAvailable: Bool
@@ -42,6 +68,10 @@ struct TrainerSidebar: View {
                     Picker("Focus", selection: $goal) {
                         ForEach(["Off", "Line", "Pace", "Balanced"], id: \.self) { Text($0) }
                     }
+                    #if !WHEEL_CHECKS
+                    Button("Import practice model…", action: installModel)
+                    if !modelMessage.isEmpty { Text(modelMessage).font(.caption) }
+                    #endif
                     Text("Experimental estimates from gameplay. Confirm units in Setup. No pedal or tire sensors.")
                         .font(.caption).foregroundStyle(.secondary)
                 }.padding(.top, 8)

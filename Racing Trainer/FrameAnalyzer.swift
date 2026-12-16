@@ -1404,14 +1404,18 @@ nonisolated struct PracticeForecast: Decodable, Sendable {
     let pixels: [[Int]]
     let motion: [String: [Double]]
 
-    static let shared: Self? = {
-        guard let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-              let data = try? Data(contentsOf: folder.appendingPathComponent("Racing Trainer/PracticeModel.json")),
-              let model = try? JSONDecoder().decode(Self.self, from: data),
+    static func decode(_ data: Data) -> Self? {
+        guard let model = try? JSONDecoder().decode(Self.self, from: data),
               model.version == 1, model.pixels.count == 256,
               model.pixels.allSatisfy({ $0.count == 3 && $0.allSatisfy { (0...100_000_000).contains($0) } })
         else { return nil }
         return model
+    }
+
+    static let shared: Self? = {
+        guard let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let data = try? Data(contentsOf: folder.appendingPathComponent("Racing Trainer/PracticeModel.json")) else { return nil }
+        return Self.decode(data)
     }()
 
     func forecast(mps: Double, curvature: Double) -> (slowing: Double, speeding: Double, bend: Double)? {
