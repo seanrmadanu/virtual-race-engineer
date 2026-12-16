@@ -401,7 +401,11 @@ nonisolated struct TurnNowGate: Equatable, Sendable {
 /// strict agreement. Current direction tolerates a short candidate transition,
 /// bounded by the last frame that actually supported the accepted direction.
 private nonisolated struct DirectionConfirmation {
-    var retainsAccepted = false
+    let retainsAccepted: Bool
+
+    init(retainsAccepted: Bool = false) {
+        self.retainsAccepted = retainsAccepted
+    }
     private var candidate = "unknown"
     private var since = 0.0
     private var lastCapture: Double?
