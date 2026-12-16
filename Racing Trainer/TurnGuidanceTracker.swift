@@ -176,7 +176,10 @@ nonisolated struct TurnGuidanceTracker {
         rates.sort()
         let rate = rates.isEmpty ? 0 : rates[rates.count / 2]
         let approaching = rate >= 0.015 && rate <= 0.6
-        let eta = approaching && matchedNext ? distance.map { $0 / rate } : nil
+        // Account for time already spent processing this frame. Bound extrapolation
+        // to a fraction of the marker gap and require corroborating road evidence.
+        let elapsed = min(0.15, max(0, time - capture))
+        let eta = approaching && matchedNext ? distance.map { max(0, $0 / rate - elapsed) } : nil
 
         let roadContradictsCurrent = roadDirection != "unknown" && roadDirection != current
         // How far the tracked bend's onset is from the car. The player marker
@@ -184,12 +187,13 @@ nonisolated struct TurnGuidanceTracker {
         // marker's centre this can never reach zero.
         let gap = near?.startGap ?? .infinity
         let onset = distance.map { rule.measuresFromVisibleRoute ? $0 - gap : $0 } ?? .infinity
+        let advance = approaching && roadDirection == current && matchedNext ? min(0.012, rate * elapsed) : 0
         let routeConnected = rule.measuresFromVisibleRoute ? gap.isFinite : gap <= rule.reach
         let roadAllows = rule.roadMustAgree ? roadDirection == current : !roadContradictsCurrent
         turnNowGate = TurnNowGate(current: current, roadDirection: roadDirection,
             routeAtCar: moving && ["left", "right"].contains(current) && currentFilter.supportedAt == capture
                 && matchedNext && next == current && approachedFromOutside && approaching
-                && routeConnected && onset <= rule.reach
+                && routeConnected && onset - advance <= rule.reach
                 && track.first.map({ capture - $0.time >= 0.7 }) == true,
             moving: moving, currentSupported: currentFilter.supportedAt == capture,
             next: matchedNext ? next : "unknown", startGap: near?.startGap, distance: distance,
@@ -218,7 +222,7 @@ nonisolated struct TurnGuidanceTracker {
             }
             // Even in visible-route mode a contradictory road bend vetoes the cue.
             if moving, currentFilter.supportedAt == capture, matchedNext, next == current, approachedFromOutside, approaching,
-               routeConnected, onset <= rule.reach,
+               routeConnected, onset - advance <= rule.reach,
                let first = track.first, capture - first.time >= 0.7,
                roadAllows, firedAt == nil,
                time - (delivered["turn_now|\(current)"] ?? -.infinity) >= 4 {
@@ -231,7 +235,7 @@ nonisolated struct TurnGuidanceTracker {
             }
             if moving, !completedTurn, currentFilter.supportedAt == capture,
                let firedAt, time - firedAt <= 0.8, roadAllows,
-               matchedNext, onset <= rule.reach + 0.015 {
+               matchedNext, onset - advance <= rule.reach + 0.015 {
                 return sample(time, .turnNow, current, "Confirmed turn-in remains at the vehicle", current: current, upcoming: upcoming)
             }
             return sample(time, .following, current, "Stable nearby route tangent indicates the current bend",

@@ -164,6 +164,7 @@ final class FrameAnalyzer:
         MinimapAnalyzerSnapshot.empty
 
     /// Lane lines with paint support in their own frame (smoothed). Used by guidance.
+    private(set) var modelSupportsLine: Bool?
     @Published private(set) var roadLines = RoadLineObservation.empty
     /// Lane lines for drawing: also holds a line briefly through a dropout.
     @Published private(set) var roadDisplay = RoadLineObservation.empty
@@ -777,6 +778,7 @@ final class FrameAnalyzer:
             self.minimapSnapshot =
                 .empty
 
+            self.modelSupportsLine = nil
             self.roadLines = .empty
             self.roadDisplay = .empty
             self.turnGuidance = .empty
@@ -981,6 +983,8 @@ final class FrameAnalyzer:
         autoreleasepool {
             let camera = RoadCameraMode(rawValue: UserDefaults.standard.string(forKey: "hud.pathRibbonCamera") ?? "chase") ?? .chase
             let result = roadTracker.update(pixelBuffer, at: sourceFrameUptime, camera: camera)
+            let focus = UserDefaults.standard.string(forKey: "practice.goal") ?? "Off"
+            let support = focus == "Off" ? nil : PracticeForecast.shared?.supports(result.observation, pixels: pixelBuffer)
             let completed = ProcessInfo.processInfo.systemUptime
             var observation = result.observation, display = result.display
             observation.availableAt = completed
@@ -998,6 +1002,8 @@ final class FrameAnalyzer:
 
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentGeneration(currentGeneration) else { return }
+                guard observation.capturedAt >= self.roadLines.capturedAt else { return }
+                self.modelSupportsLine = support
                 self.roadLines = observation
                 self.roadDisplay = display
             }
@@ -1389,5 +1395,62 @@ final class FrameAnalyzer:
         stateLock.unlock()
 
         return shouldPublish
+    }
+}
+
+/// Optional private model. Absent or incompatible files leave geometric coaching intact.
+nonisolated struct PracticeForecast: Decodable, Sendable {
+    let version: Int
+    let pixels: [[Int]]
+    let motion: [String: [Double]]
+
+    static let shared: Self? = {
+        guard let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+              let data = try? Data(contentsOf: folder.appendingPathComponent("Racing Trainer/PracticeModel.json")),
+              let model = try? JSONDecoder().decode(Self.self, from: data),
+              model.version == 1, model.pixels.count == 256,
+              model.pixels.allSatisfy({ $0.count == 3 && $0.allSatisfy { (0...100_000_000).contains($0) } })
+        else { return nil }
+        return model
+    }()
+
+    func forecast(mps: Double, curvature: Double) -> (slowing: Double, speeding: Double, bend: Double)? {
+        guard (0...200).contains(mps), abs(curvature) <= 1 else { return nil }
+        let bin = min(5, Int(mps / 10)) * 9 + max(-4, min(4, Int((curvature / 0.004).rounded(.toNearestOrEven)))) + 4
+        guard let values = motion[String(bin)], values.count == 4, values[0] >= 20,
+              (0...1).contains(values[1]), (0...1).contains(values[2]), abs(values[3]) <= 1 else { return nil }
+        return (values[1], values[2], values[3])
+    }
+
+    /// Sample known line locations and adjacent pavement in the road worker.
+    /// A veto affects only the experimental line overlay, never GPS.
+    func supports(_ road: RoadLineObservation, pixels buffer: CVPixelBuffer) -> Bool? {
+        guard road.hasCorridor, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let w = CVPixelBufferGetWidth(buffer), h = CVPixelBufferGetHeight(buffer)
+        let stride = CVPixelBufferGetBytesPerRow(buffer), dx = max(1, w / 80)
+        var lines = 0, pavement = 0, samples = 0
+        for (l, r) in zip(road.left, road.right) where (0.44...0.77).contains(l.y) {
+            let row = base.advanced(by: Int(l.y * Double(h)) * stride).assumingMemoryBound(to: UInt8.self)
+            for (x, paint) in [(l.x,true),(r.x,true),(l.x * 0.8 + r.x * 0.2,false),(l.x * 0.2 + r.x * 0.8,false)] {
+                guard (0.04...0.96).contains(x), l.y < 0.5 || !(0.31...0.69).contains(x) else { continue }
+                let col = Int(x * Double(w))
+                guard col >= dx, col + dx < w else { continue }
+                let p = row + col * 4
+                let red = Int(p[2]), green = Int(p[1]), blue = Int(p[0])
+                let luma = (red + 2 * green + blue) / 4
+                let chroma = max(red,green,blue) - min(red,green,blue)
+                let contrast = abs(green - (Int(p[1 - dx * 4]) + Int(p[1 + dx * 4])) / 2)
+                let cell = pixels[luma / 32 * 32 + min(3, chroma / 20) * 8 + min(7, contrast / 10)]
+                let total = cell.reduce(0,+)
+                guard total >= 20 else { continue }
+                samples += 1
+                if paint && cell[2] * 10 >= total { lines += 1 }
+                if !paint && cell[1] > cell[0] { pavement += 1 }
+            }
+        }
+        return samples >= 8 ? lines >= 2 && pavement >= 2 : nil
     }
 }

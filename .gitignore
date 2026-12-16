@@ -29,3 +29,10 @@ Package.resolved
 data/
 evaluation-output/
 *.xcresult/
+
+# Private session inputs and fitted models
+*.rgb
+*.mp4
+*.mov
+PracticeModel.json
+capture-*.jsonl
