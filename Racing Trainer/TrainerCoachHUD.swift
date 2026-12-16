@@ -322,6 +322,8 @@ struct TrainerCoachHUD: View {
     var isPaused = false
 
     @State private var sessionStart = Date()
+    @StateObject private var traffic = TrafficMonitor()
+    @AppStorage("coach.traffic") private var showTraffic = false
     @State private var practice = PracticeState()
     @State private var health = GuidanceHealth()
     @AppStorage("practice.health") private var showHealth = false
@@ -379,6 +381,8 @@ struct TrainerCoachHUD: View {
                 now: context.date
             )
             .onChange(of: context.date, initial: true) { _, _ in
+                traffic.tick(analyzer, enabled: showTraffic && !isPaused && showsNavigationCard,
+                             cockpit: pathRibbon == .cockpit, now: ProcessInfo.processInfo.systemUptime)
                 if showHealth {
                     health.sample(analyzer, at: ProcessInfo.processInfo.systemUptime, paused: isPaused)
                 }
@@ -394,7 +398,7 @@ struct TrainerCoachHUD: View {
             }
             .onChange(of: pathRibbon) { _, _ in analyzer.reset() }
             .onChange(of: showHealth) { _, _ in health = GuidanceHealth() }
-            .onDisappear { voice.stop() }
+            .onDisappear { voice.stop(); traffic.stop(analyzer) }
         }
     }
 
@@ -403,6 +407,8 @@ struct TrainerCoachHUD: View {
         let liveTurn = analyzer.turnGuidance
         let guidanceTime = GuidanceDisplayClock.time(now: currentUptime, guidance: liveTurn, isPaused: isPaused)
         let turnIsFresh = liveTurn.isFresh(at: guidanceTime)
+        let advisory = showTraffic && !isPaused ? traffic.advisory(analyzer, at: currentUptime) : nil
+        let trafficError = showTraffic && traffic.unavailable && !isPaused
         let scale = Self.layoutScale(for: containerSize)
         let width = containerSize.width
         let height = containerSize.height
@@ -452,7 +458,7 @@ struct TrainerCoachHUD: View {
             let mayCoach = !isPaused && practice.session == liveTurn.sourceSessionID
                 && liveTurn.cue.waitingFor != .routeBehind && analyzer.roadLines.isFresh(at: currentUptime)
                 && (turnIsFresh || practice.centerOnly)
-            if mayCoach && showsPathHighlight && goal != "Off" && !practice.line.isEmpty {
+            if advisory == nil && mayCoach && showsPathHighlight && goal != "Off" && !practice.line.isEmpty {
                 Path { path in
                     for (index, point) in practice.line.enumerated() {
                         let p = CGPoint(x: videoRect.minX + videoRect.width * point.x,
@@ -468,11 +474,16 @@ struct TrainerCoachHUD: View {
 
             if showsNavigationCard {
                 VStack(spacing: 5) {
-                    if mayCoach && goal != "Off", let hint = practice.hint { Text(hint).font(.headline) }
+                    if let advisory {
+                        Text(advisory).font(.headline).foregroundStyle(HUDPalette.amber)
+                    } else if mayCoach && goal != "Off", let hint = practice.hint {
+                        Text(hint).font(.headline)
+                    }
+                    if trafficError { Text("Traffic detection unavailable").font(.caption) }
                     if observe && !practice.status.isEmpty { Text(practice.status).font(.caption.monospacedDigit()) }
                 }
                 .foregroundStyle(.white)
-                .background { if (mayCoach && practice.hint != nil) || !practice.status.isEmpty {
+                .background { if trafficError || advisory != nil || (mayCoach && practice.hint != nil) || !practice.status.isEmpty {
                     RoundedRectangle(cornerRadius: 10).fill(Color.black.opacity(0.82)).padding(-7)
                 } }
                 .scaleEffect(scale, anchor: .top)
@@ -592,7 +603,7 @@ private struct NavigationCardView: View {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private var instruction: String { turnCue?.title ?? "Guidance unavailable" }
+    private var instruction: String { turnCue?.instruction ?? "Guidance unavailable" }
     private var isAvailable: Bool { turnCue.map { $0.stage != .unavailable } ?? false }
     private var isTurnNow: Bool { turnCue?.stage == .turnNow }
     private var needsRoute: Bool { turnCue?.waitingFor == .routeBehind }
@@ -600,7 +611,7 @@ private struct NavigationCardView: View {
     private var symbol: String {
         if needsRoute { return "exclamationmark.triangle.fill" }
         guard let turnCue, isAvailable else { return "ellipsis" }
-        switch turnCue.primaryDirection {
+        switch turnCue.advanceDirection ?? turnCue.primaryDirection {
         case "straight": return "arrow.up"
         case "left": return "arrow.turn.up.left"
         case "right": return "arrow.turn.up.right"
@@ -622,7 +633,7 @@ private struct NavigationCardView: View {
                     .font(.system(size: 28, weight: highlighted ? .bold : .semibold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                if let upcoming = turnCue?.upcomingTitle {
+                if let upcoming = turnCue?.detail {
                     Text(upcoming)
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(HUDPalette.label)

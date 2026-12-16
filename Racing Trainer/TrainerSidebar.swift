@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 /// Practice controls do not subscribe to the analyzer's high-frequency updates.
 /// Expensive diagnostics are constructed only when their separate sheet opens.
 struct TrainerSidebar: View {
+    @AppStorage("coach.traffic") private var traffic = false
     @AppStorage("coach.voiceMuted") private var voiceMuted = true
     @AppStorage("coach.voiceVolume") private var voiceVolume = 0.7
     @AppStorage("coach.routeWarnings") private var routeWarnings = false
@@ -51,10 +52,15 @@ struct TrainerSidebar: View {
         VStack(alignment: .leading, spacing: 24) {
             VStack(alignment: .leading, spacing: 10) {
                 Label("Practice", systemImage: "steeringwheel").font(.title2.weight(.semibold))
-                Text("Follow the turn guidance over your gameplay.")
+                Text("Watch the top bar for the next bend. Wait for the turn cue before steering.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Text("The wheel illustrates direction. It is not a calibrated steering angle.")
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle("Traffic alerts (experimental)", isOn: $traffic)
+            if traffic {
+                Text("Estimates closing traffic ahead. Side hints stay inside the current lane. Blind spots are outside the camera view.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             DisclosureGroup("Vehicle coaching") {
                 VStack(alignment: .leading, spacing: 10) {

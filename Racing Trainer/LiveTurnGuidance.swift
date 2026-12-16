@@ -197,11 +197,15 @@ nonisolated struct SpokenTurnGate {
     private var priority = 0
     private var lastActive = -Double.infinity
     private var warnedAt = -Double.infinity
+    private var lastPreview: (side: String, time: Double)?
 
     mutating func update(_ snapshot: LiveTurnGuidanceSnapshot, at now: Double,
                          includeBends: Bool, includeRouteWarnings: Bool = false) -> (active: Bool, phrase: String?) {
         if session != snapshot.sourceSessionID || now < lastActive || now - lastActive > 0.65 {
+            let sameSession = session == snapshot.sourceSessionID && now >= lastActive
+            let preview = lastPreview, warning = warnedAt
             self = Self()
+            if sameSession { lastPreview = preview; warnedAt = warning }
             session = snapshot.sourceSessionID
         }
         let cue = snapshot.cue
@@ -213,6 +217,18 @@ nonisolated struct SpokenTurnGate {
             lastActive = now
             return (true, announce ? "Please follow the route" : nil)
         }
+        if snapshot.isFresh(at: now), cue.stage == .headsUp, cue.advanceDirection == cue.direction,
+           let seconds = cue.advanceSeconds, (2...3).contains(seconds),
+           includeBends || ["medium", "sharp", "uTurn"].contains(cue.advanceSeverity ?? "") {
+            if let prior = lastPreview, prior.side == cue.direction, now - prior.time < 5 {
+                return (now - prior.time < 1.5, nil)
+            }
+            lastPreview = (cue.direction, now)
+            lastActive = now
+            return (true, "\(cue.advanceName) in about \(seconds) seconds")
+        }
+        if snapshot.isFresh(at: now), cue.stage == .headsUp, let prior = lastPreview,
+           cue.advanceDirection == prior.side, now - prior.time < 1.5 { return (true,nil) }
         guard snapshot.isFresh(at: now), [.turnNow, .following].contains(cue.stage),
               ["left","right"].contains(cue.direction) else { return (false,nil) }
         if side != cue.direction { side = cue.direction; priority = 0 }

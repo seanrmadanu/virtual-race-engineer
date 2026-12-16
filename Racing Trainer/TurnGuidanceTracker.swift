@@ -18,6 +18,7 @@ nonisolated struct TurnGuidanceTracker {
     private var approachedFromOutside = false
     private var firedAt: Double?
     private var announced = false
+    private var lookahead = TurnLookahead()
     private var delivered: [String: Double] = [:]
     private var maneuverDirection: String?
     private var maneuver = "bend"
@@ -181,6 +182,8 @@ nonisolated struct TurnGuidanceTracker {
         let elapsed = min(0.15, max(0, time - capture))
         let eta = approaching && matchedNext ? distance.map { max(0, $0 / rate - elapsed) } : nil
 
+        let advanceCue = lookahead.read(side: next, severity: selection.severity,
+            eta: matchedNext && moving ? eta : nil, capture: capture, now: time)
         let roadContradictsCurrent = roadDirection != "unknown" && roadDirection != current
         // How far the tracked bend's onset is from the car. The player marker
         // hides the first 0.05 to 0.09 of the route, so measured from the
@@ -245,8 +248,13 @@ nonisolated struct TurnGuidanceTracker {
         let resolvedCurrent = roadDirection == "straight" ? "straight" : roadContradictsCurrent ? "unknown" : current
         if matchedNext, let distance, distance <= 0.30 || (eta.map { $0 <= 6 } == true) {
             let cue = !announced; announced = true
-            return sample(time, .headsUp, next, "Upcoming bend is separate from the current path", eta: eta,
+            var call = sample(time, .headsUp, next, "Upcoming bend is separate from the current path", eta: eta,
                           cue: cue, current: resolvedCurrent, upcoming: upcoming)
+            if upcoming == next || upcoming == "unknown" {
+                call.advanceSeconds = advanceCue.seconds
+                call.advanceSeverity = advanceCue.severity
+            }
+            return call
         }
         if resolvedCurrent == "straight" {
             return sample(time, .straight, "straight", "Stable near-route direction is straight", current: "straight", upcoming: upcoming)
@@ -258,6 +266,7 @@ nonisolated struct TurnGuidanceTracker {
     }
 
     private mutating func clearApproach() {
+        lookahead = TurnLookahead()
         approachDirection = nil; track = []; approachedFromOutside = false; firedAt = nil; announced = false
     }
 

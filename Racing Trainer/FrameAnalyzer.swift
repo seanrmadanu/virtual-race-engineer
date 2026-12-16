@@ -547,6 +547,7 @@ final class FrameAnalyzer:
         }
         lastEnvelopeTime = currentUptime
         if keepsLatestFrame { latestFrameStorage = pixelBuffer }
+        if wantsTrafficFrame { trafficFrame = frame }
 
         capturedFrameCountStorage +=
             1
@@ -662,6 +663,18 @@ final class FrameAnalyzer:
 
     // The newest frame, kept only while the setup checklist is reading the
     // screen. It is never guidance evidence.
+    private var wantsTrafficFrame = false
+    private var trafficFrame: FrameEnvelope?
+
+    // One pending frame, independent of menu OCR. A slow worker skips frames.
+    func takeTrafficFrame(enabled: Bool) -> FrameEnvelope? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        wantsTrafficFrame = enabled
+        defer { trafficFrame = nil }
+        return enabled ? trafficFrame : nil
+    }
+
     private var keepsLatestFrame = false
     private var latestFrameStorage: CVPixelBuffer?
 
@@ -684,6 +697,7 @@ final class FrameAnalyzer:
         stateLock.lock()
 
         latestFrameStorage = nil
+        trafficFrame = nil
 
         lastEnvelopeTime = -.infinity
         generation +=
