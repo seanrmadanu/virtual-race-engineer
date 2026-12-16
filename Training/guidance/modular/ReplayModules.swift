@@ -9,8 +9,8 @@ enum ReplayModules {
         if args.count == 2, args[0] == "--self-test" {
             try runNativeModuleChecks(imageURL: URL(fileURLWithPath: args[1])); return
         }
-        guard args.count == 4, ["km/h", "mph", "unknown"].contains(args[2]), ["reference-video2-v1", "unconfirmed"].contains(args[3]) else {
-            throw Failure(message: "Usage: replay-modules.sh VIDEO NEW_OUTPUT_DIRECTORY km/h|mph|unknown reference-video2-v1|unconfirmed")
+        guard args.count == 4, ["km/h", "mph", "unknown"].contains(args[2]), ["motorfest-standard-v1", "reference-video2-v1", "unconfirmed"].contains(args[3]) else {
+            throw Failure(message: "Usage: replay-modules.sh VIDEO NEW_OUTPUT_DIRECTORY km/h|mph|unknown motorfest-standard-v1|reference-video2-v1|unconfirmed")
         }
         let input = URL(fileURLWithPath: args[0]), output = URL(fileURLWithPath: args[1])
         let sourceBefore = try input.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])

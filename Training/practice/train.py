@@ -5,10 +5,15 @@ import argparse
 import json
 from collections import defaultdict
 from pathlib import Path
+if __package__:
+    from .prepare import digest
+else:
+    from prepare import digest
 
 W, H = 160, 90
 pixels = [[0] * 3 for _ in range(256)]
 motion = defaultdict(list)
+controller = defaultdict(list)
 
 
 def edge(points, y):
@@ -42,7 +47,7 @@ def label(image, road):
 
 
 def ingest(path):
-    frames = {}
+    frames, controls = {}, {}
     with path.open() as stream:
         for line in stream:
             data = json.loads(line)
@@ -51,8 +56,22 @@ def ingest(path):
             v = None
             if speed.get('state') == 'fresh' and speed.get('units') in ('mph', 'km/h'):
                 v = speed['value']['number'] * (0.44704 if speed['units'] == 'mph' else 1 / 3.6)
-            frames[round(row['time'] * 10)] = (v, data['roads']['edges'])
+            tick = round(row['time'] * 10)
+            frames[tick] = (v, data['roads']['edges'])
+            if 'recordedInputs' in data:
+                controls[tick] = data['recordedInputs']
     for t, (v, road) in frames.items():
+        # Offline half-second control targets require measured inputs. Future
+        # speed, road and controls are never features for the current prediction.
+        past = frames.get(t - 5, (None, {}))[0]
+        target = controls.get(t + 5)
+        bend = road.get('curvature')
+        if (target and v is not None and past is not None and bend is not None
+                and v >= 3 and abs(v-past) <= 7):
+            speed_bin = min(5, int(v / 10))
+            bend_bin = max(-4, min(4, round(bend / .004)))
+            trend = int(v-past > .75) - int(v-past < -.75)
+            controller[(speed_bin, bend_bin, trend)].append(target)
         future, next_road = frames.get(t + 10, (None, {}))
         c, c1 = road.get('curvature'), next_road.get('curvature')
         if None in (v, future, c, c1) or v < 3 or abs(future-v) > 14:
@@ -71,10 +90,30 @@ def ingest(path):
 
 def fit():
     parser = argparse.ArgumentParser()
-    parser.add_argument('sessions', type=Path, nargs='+')
+    parser.add_argument('sessions', type=Path, nargs='*')
+    parser.add_argument('--dataset', type=Path, help='Complete dataset from prepare.py')
     parser.add_argument('-o', type=Path, required=True)
     args = parser.parse_args()
+    if bool(args.sessions) == bool(args.dataset):
+        parser.error('Choose either a prepared dataset or legacy training capture files')
+    if args.dataset:
+        index = json.loads((args.dataset / 'index.json').read_text())
+        args.sessions = [args.dataset / 'train' / ('capture-' + r['sha256'] + '.jsonl')
+                         for r in index if r['split'] == 'train']
+    if not args.sessions:
+        parser.error('No training sessions')
+    seen = set()
     for session in args.sessions:
+        session = session.resolve()
+        if session in seen or session.parent.name in ('validation', 'holdout'):
+            parser.error('Duplicate or reserved session')
+        seen.add(session)
+        if args.dataset:
+            if session.parent != (args.dataset.resolve() / 'train'):
+                parser.error('Invalid capture path')
+            if not any(r['split'] == 'train' and r['traceSHA256'] == digest(session)
+                       for r in index if 'capture-' + r['sha256'] + '.jsonl' == session.name):
+                parser.error('Trace does not match its dataset index')
         ingest(session)
     stats = {}
     for k, values in motion.items():
@@ -85,8 +124,20 @@ def fit():
                         round(sum(c for a,c in values)/n, 6)]
     if not stats or not all(map(sum, zip(*pixels))):
         raise ValueError('No usable motion or missing pixel class')
-    args.o.write_text(json.dumps(dict(version=1, sessions=len(args.sessions), pixels=pixels,
-                                     motion=stats), sort_keys=True, indent=1)+'\n')
+    model = dict(version=1, sessions=len(args.sessions), pixels=pixels, motion=stats)
+    estimates = {}
+    for bins, targets in controller.items():
+        if len(targets) < 20:
+            continue
+        cell = {'samples': len(targets)}
+        for name in ('steering', 'brake', 'throttle'):
+            cell[name] = round(sum(v[name] for v in targets) / len(targets), 5)
+        estimates[','.join(map(str, bins))] = cell
+    if estimates:
+        model['offlineController'] = dict(horizonSeconds=.5, bins=estimates)
+    with args.o.open('x') as out:
+        json.dump(model, out, sort_keys=True, indent=1, allow_nan=False)
+        out.write('\n')
 
 
 if __name__ == '__main__':
